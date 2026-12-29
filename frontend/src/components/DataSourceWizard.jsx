@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import axios from 'axios';
-import { X, CheckCircle, Loader2, AlertTriangle, ArrowRight } from 'lucide-react';
+import { X, CheckCircle, Loader2, AlertTriangle, ArrowRight, Globe } from 'lucide-react';
 import ModalDialog from './ModalDialog';
 import { API_BASE_URL } from '../config';
 
@@ -9,10 +9,18 @@ const SOURCES = ['PostgreSQL', 'MySQL', 'Snowflake', 'BigQuery', 'SQL Server', '
 const CONNECTION_PLACEHOLDERS = {
   PostgreSQL: 'postgresql://user:pass@localhost:5432/db',
   MySQL: 'mysql://user:pass@localhost:3306/db',
-  'SQL Server': 'mssql+pyodbc://user:pass@localhost/db',
-  Snowflake: 'snowflake://user:pass@account/db',
-  BigQuery: 'bigquery://project-id',
+  'SQL Server': 'mssql+pymssql://user:pass@host:1433/db',
+  Snowflake: 'snowflake://user:pass@account/db/schema?warehouse=wh',
+  BigQuery: 'bigquery://project-id/dataset',
   SQLite: 'sqlite:///database.db',
+};
+
+const PUBLIC_SAMPLES = {
+  MySQL: {
+    label: 'Try public Rfam MySQL (read-only)',
+    name: 'Rfam Public',
+    url: 'mysql://rfamro@mysql-rfam-public.ebi.ac.uk:4497/Rfam',
+  },
 };
 
 export default function DataSourceWizard({ onClose, onComplete, prefill = null }) {
@@ -22,9 +30,28 @@ export default function DataSourceWizard({ onClose, onComplete, prefill = null }
     name: prefill?.name || '',
     host: prefill?.connectionHint || '',
   });
+  const [drivers, setDrivers] = useState({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [stats, setStats] = useState({ tables: 0, columns: 0, dialect: '' });
+
+  useEffect(() => {
+    let cancelled = false;
+    axios
+      .get(`${API_BASE_URL}/api/drivers`)
+      .then((res) => {
+        if (!cancelled && res.data && typeof res.data === 'object') {
+          setDrivers(res.data);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const selectedDriverInfo = drivers[sourceType];
+  const sample = PUBLIC_SAMPLES[sourceType];
 
   const handleConnect = async (e) => {
     e?.preventDefault();
@@ -72,6 +99,8 @@ export default function DataSourceWizard({ onClose, onComplete, prefill = null }
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
                 {SOURCES.map((src) => {
                   const selected = sourceType === src;
+                  const drv = drivers[src];
+                  const missingDriver = drv && drv.installed === false;
                   return (
                     <button
                       type="button"
@@ -87,9 +116,24 @@ export default function DataSourceWizard({ onClose, onComplete, prefill = null }
                         color: 'var(--text-primary)',
                         fontWeight: selected ? 600 : 400,
                         backgroundColor: selected ? 'rgba(79, 140, 255, 0.14)' : 'transparent',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        gap: '4px',
                       }}
                     >
-                      {src}
+                      <span>{src}</span>
+                      {drv && (
+                        <span
+                          style={{
+                            fontSize: '0.68rem',
+                            fontWeight: 500,
+                            color: missingDriver ? 'var(--warning)' : 'var(--success)',
+                          }}
+                        >
+                          {missingDriver ? 'Driver missing' : 'Ready'}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -149,7 +193,38 @@ export default function DataSourceWizard({ onClose, onComplete, prefill = null }
                       Re-enter credentials if your database requires a password (passwords are not stored in browser storage).
                     </div>
                   )}
+                  <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: '6px' }}>
+                    <code>localhost</code> works only when the backend runs on this machine. Cloud backends (e.g. Render) need a publicly reachable database URL.
+                  </div>
                 </div>
+
+                {selectedDriverInfo && selectedDriverInfo.installed === false && (
+                  <div
+                    role="alert"
+                    style={{
+                      fontSize: '0.82rem',
+                      color: 'var(--warning)',
+                      backgroundColor: 'rgba(245, 158, 11, 0.1)',
+                      border: '1px solid rgba(245, 158, 11, 0.3)',
+                      padding: '10px 12px',
+                      borderRadius: '8px',
+                    }}
+                  >
+                    The <strong>{sourceType}</strong> driver is not installed on this backend. Install with:{' '}
+                    <code>{selectedDriverInfo.install_cmd}</code>
+                  </div>
+                )}
+
+                {sample && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    style={{ fontSize: '0.8rem', padding: '8px 12px', justifyContent: 'center' }}
+                    onClick={() => setFormData({ name: sample.name, host: sample.url })}
+                  >
+                    <Globe size={14} aria-hidden="true" /> {sample.label}
+                  </button>
+                )}
               </div>
               <button
                 type="submit"

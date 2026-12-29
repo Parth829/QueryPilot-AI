@@ -1,4 +1,6 @@
+import importlib.util
 from typing import List, Dict, Any, Tuple
+from urllib.parse import urlparse
 from sqlalchemy import create_engine, inspect, text
 from .vector_store import add_schema_info, remove_source_schema
 
@@ -13,6 +15,39 @@ DIALECT_MAP: Dict[str, Tuple[str, str]] = {
     "bigquery": ("bigquery", "BigQuery"),
 }
 
+DRIVER_HINTS: Dict[str, Tuple[str, str]] = {
+    "pymysql": ("MySQL", "pip install pymysql"),
+    "psycopg2": ("PostgreSQL", "pip install psycopg2-binary"),
+    "pyodbc": ("SQL Server", "pip install pyodbc (or pymssql)"),
+    "pymssql": ("SQL Server", "pip install pymssql"),
+    "snowflake": ("Snowflake", "pip install snowflake-sqlalchemy"),
+    "sqlalchemy_bigquery": ("BigQuery", "pip install sqlalchemy-bigquery"),
+}
+
+
+def _has_module(module_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
+def get_available_drivers() -> Dict[str, Dict[str, Any]]:
+    """Reports which database drivers are installed on the running backend."""
+    has_pyodbc = _has_module("pyodbc")
+    has_pymssql = _has_module("pymssql")
+    return {
+        "PostgreSQL": {"installed": _has_module("psycopg2"), "install_cmd": "pip install psycopg2-binary"},
+        "MySQL": {"installed": _has_module("pymysql"), "install_cmd": "pip install pymysql"},
+        "SQLite": {"installed": True, "install_cmd": "Built-in"},
+        "SQL Server": {
+            "installed": has_pyodbc or has_pymssql,
+            "install_cmd": "pip install pymssql (or pyodbc + OS ODBC driver)",
+        },
+        "Snowflake": {"installed": _has_module("snowflake.sqlalchemy"), "install_cmd": "pip install snowflake-sqlalchemy"},
+        "BigQuery": {"installed": _has_module("sqlalchemy_bigquery"), "install_cmd": "pip install sqlalchemy-bigquery"},
+    }
+
 
 def map_sqlalchemy_dialect(sa_dialect: str) -> Tuple[str, str]:
     """Maps SQLAlchemy engine.dialect.name to (sqlglot_dialect, human_label)."""
@@ -21,13 +56,60 @@ def map_sqlalchemy_dialect(sa_dialect: str) -> Tuple[str, str]:
 
 
 def _normalize_connection_string(conn_str: str) -> str:
-    """Normalizes common URL schemes for SQLAlchemy 2.0 drivers."""
+    """Normalizes common URL schemes to explicit SQLAlchemy 2.0/2.1 drivers."""
     cleaned = conn_str.strip()
     if cleaned.startswith("mysql://"):
         return cleaned.replace("mysql://", "mysql+pymysql://", 1)
+    if cleaned.startswith("mariadb://"):
+        return cleaned.replace("mariadb://", "mysql+pymysql://", 1)
     if cleaned.startswith("postgres://"):
-        return cleaned.replace("postgres://", "postgresql://", 1)
+        return cleaned.replace("postgres://", "postgresql+psycopg2://", 1)
+    if cleaned.startswith("postgresql://"):
+        return cleaned.replace("postgresql://", "postgresql+psycopg2://", 1)
+    if cleaned.startswith("sqlserver://"):
+        driver = "pymssql" if _has_module("pymssql") and not _has_module("pyodbc") else "pyodbc"
+        return cleaned.replace("sqlserver://", f"mssql+{driver}://", 1)
+    if cleaned.startswith("mssql://"):
+        driver = "pymssql" if _has_module("pymssql") and not _has_module("pyodbc") else "pyodbc"
+        return cleaned.replace("mssql://", f"mssql+{driver}://", 1)
+    if cleaned.startswith("sqlite:///"):
+        # Normalize Windows backslashes so SQLAlchemy parses paths cleanly
+        prefix = "sqlite:///"
+        return prefix + cleaned[len(prefix):].replace("\\", "/")
     return cleaned
+
+
+def _format_connection_error(raw_err: Exception, conn_str: str) -> str:
+    """Produces actionable error messages for missing drivers and unreachable localhost."""
+    msg = str(raw_err)
+    lower = msg.lower()
+
+    if "no module named" in lower or "can't load plugin" in lower:
+        for mod, (label, cmd) in DRIVER_HINTS.items():
+            if mod in lower or label.lower() in lower:
+                return f"Missing {label} driver on this backend server. Install it with: `{cmd}`. Details: {msg}"
+
+    try:
+        parsed = urlparse(conn_str)
+        host = (parsed.hostname or "").lower()
+    except Exception:
+        host = ""
+
+    if host in ("localhost", "127.0.0.1", "::1") and ("connection refused" in lower or "errno 111" in lower or "2003" in lower):
+        if "errno 111" in lower:
+            return (
+                f"Cannot reach '{host}' from this deployed Linux backend. "
+                "Cloud servers (like Render) cannot connect to `localhost` on your computer. "
+                "Run the backend locally for local databases, or use a publicly reachable database URL. "
+                f"Details: {msg}"
+            )
+        return (
+            f"Cannot connect to local database at '{host}'. "
+            "Make sure the database server is running and the port/credentials are correct. "
+            f"Details: {msg}"
+        )
+
+    return f"Connection failed: {msg}"
 
 
 class EnterpriseDataSource:
@@ -42,14 +124,23 @@ class EnterpriseDataSource:
         self.metadata_cache: Dict[str, Any] = {}
 
     def connect(self) -> bool:
-        """Connect to the database with resilience options for remote servers."""
+        """Connect to any supported database with dialect-appropriate engine options."""
+        conn_str = _normalize_connection_string(self.connection_string)
         try:
-            conn_str = _normalize_connection_string(self.connection_string)
             engine_kwargs: Dict[str, Any] = {"pool_pre_ping": True}
 
             if conn_str.startswith(("mysql+", "postgresql://", "postgresql+")):
                 engine_kwargs["pool_recycle"] = 300
                 engine_kwargs["connect_args"] = {"connect_timeout": 10}
+            elif conn_str.startswith("mssql+pymssql"):
+                engine_kwargs["pool_recycle"] = 300
+                engine_kwargs["connect_args"] = {"timeout": 10, "login_timeout": 10}
+            elif conn_str.startswith("mssql+pyodbc"):
+                engine_kwargs["pool_recycle"] = 300
+                engine_kwargs["connect_args"] = {"timeout": 10}
+            elif conn_str.startswith("sqlite:"):
+                engine_kwargs["connect_args"] = {"check_same_thread": False}
+                engine_kwargs.pop("pool_pre_ping", None)
 
             self.engine = create_engine(conn_str, **engine_kwargs)
             self.dialect_name, self.dialect_label = map_sqlalchemy_dialect(self.engine.dialect.name)
@@ -59,7 +150,7 @@ class EnterpriseDataSource:
             self.is_connected = True
             return True
         except Exception as e:
-            raise Exception(f"Connection failed: {str(e)}")
+            raise Exception(_format_connection_error(e, conn_str))
 
     def extract_metadata(self) -> Dict[str, Any]:
         """Extracts real schema metadata from the connected database."""
@@ -190,6 +281,12 @@ def generate_starter_questions() -> List[Dict[str, str]]:
 
     if not all_tables:
         return []
+
+    # Prefer user-facing tables (skip internal '_' tables like _lock unless none else exist)
+    all_tables = sorted(
+        all_tables,
+        key=lambda t: (t.get("name", "").startswith("_"), -len(t.get("columns", []))),
+    )
 
     def _is_numeric(col_type: str) -> bool:
         t = (col_type or "").lower()

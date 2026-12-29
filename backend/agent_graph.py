@@ -117,8 +117,18 @@ def _dialect_specific_rules(sql_dialect: str) -> str:
         )
     if sql_dialect == "tsql":
         return (
-            "- SQL Server rules: Use TOP N instead of LIMIT N, square brackets [col] for reserved names, "
-            "and GETDATE()/DATEADD() for dates."
+            "- SQL Server (T-SQL) rules: Use TOP N instead of LIMIT N, square brackets [col] for reserved names, "
+            "and GETDATE()/DATEADD()/DATEDIFF() for dates."
+        )
+    if sql_dialect == "bigquery":
+        return (
+            "- BigQuery rules: Use backticks (`) around table names (e.g. `dataset.table`), "
+            "SAFE_DIVIDE(a, b) for division, and DATE_SUB(CURRENT_DATE(), INTERVAL N DAY) for dates."
+        )
+    if sql_dialect == "snowflake":
+        return (
+            "- Snowflake rules: Use double quotes only for case-sensitive identifiers, "
+            "IFF()/COALESCE(), and DATEADD()/DATEDIFF() for dates."
         )
     return "- Use standard dialect-appropriate quoting and date/string functions."
 
@@ -648,7 +658,12 @@ def sql_guard_agent(state: AgentState) -> AgentState:
                 if tname and tname not in cte_aliases:
                     referenced_tables.add(tname)
             
-            known_tables = {t.lower() for t in table_meta.keys()}
+            known_tables = set()
+            for t in table_meta.keys():
+                tl = t.lower()
+                known_tables.add(tl)
+                if "." in tl:
+                    known_tables.add(tl.split(".")[-1])
             unknown_tables = referenced_tables - known_tables
             if unknown_tables:
                 sample_tables = list(table_meta.keys())[:25]
@@ -680,10 +695,10 @@ def sql_guard_agent(state: AgentState) -> AgentState:
         has_limit = parsed.args.get("limit") is not None
         
         if has_star and not has_limit and isinstance(parsed, sqlglot.exp.Select):
-            # Auto-add LIMIT 1000 safely via AST for dialects that support LIMIT
-            if dialect in ("mysql", "postgres", "sqlite", "bigquery", "snowflake"):
+            # Auto-add LIMIT/TOP 1000 safely via AST for supported dialects
+            if dialect in ("mysql", "postgres", "sqlite", "bigquery", "snowflake", "tsql"):
                 state.sql_query = parsed.limit(1000).sql(dialect=dialect)
-                state.timeline.append("⚠ SQL Guard: Added LIMIT 1000 to SELECT * query for safety")
+                state.timeline.append("⚠ SQL Guard: Added row cap (1000) to SELECT * query for safety")
         
         has_where = parsed.find(sqlglot.exp.Where) is not None
         has_group = parsed.find(sqlglot.exp.Group) is not None

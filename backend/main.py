@@ -207,6 +207,11 @@ def api_get_sources():
     from .data_sources import get_data_sources
     return get_data_sources()
 
+@app.get("/api/drivers")
+def api_get_drivers():
+    from .data_sources import get_available_drivers
+    return get_available_drivers()
+
 @app.get("/api/schema")
 def api_get_schema():
     from .data_sources import get_schema_overview, generate_starter_questions

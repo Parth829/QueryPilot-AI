@@ -1,0 +1,13 @@
+# Optional database drivers for enterprise warehouses in the Connect Wizard.
+# Keep these separate from requirements.txt so lightweight cloud builds (e.g. Render)
+# don't fail on optional OS dependencies like unixodbc-dev.
+#
+# Install only what you need:
+#   pip install -r backend/requirements-optional.txt
+#
+# SQL Server (no OS ODBC driver required on most platforms):
+pymssql
+# Snowflake:
+snowflake-sqlalchemy
+# Google BigQuery:
+sqlalchemy-bigquery
