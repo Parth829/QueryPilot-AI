@@ -21,14 +21,12 @@ def map_sqlalchemy_dialect(sa_dialect: str) -> Tuple[str, str]:
 
 
 def _normalize_connection_string(conn_str: str) -> str:
-    """Normalizes common URL schemes for SQLAlchemy 2.x drivers."""
+    """Normalizes common URL schemes for SQLAlchemy 2.0 drivers."""
     cleaned = conn_str.strip()
     if cleaned.startswith("mysql://"):
         return cleaned.replace("mysql://", "mysql+pymysql://", 1)
     if cleaned.startswith("postgres://"):
-        return cleaned.replace("postgres://", "postgresql+psycopg2://", 1)
-    if cleaned.startswith("postgresql://"):
-        return cleaned.replace("postgresql://", "postgresql+psycopg2://", 1)
+        return cleaned.replace("postgres://", "postgresql://", 1)
     return cleaned
 
 
@@ -159,163 +157,6 @@ def get_data_sources() -> List[Dict[str, Any]]:
         }
         for src in _CONNECTED_SOURCES
     ]
-
-
-def get_schema_summary(source_name: str = None) -> Dict[str, List[Dict[str, Any]]]:
-    """Returns tables and columns for connected data sources (for sidebar schema browser)."""
-    result: Dict[str, List[Dict[str, Any]]] = {}
-    for src in _CONNECTED_SOURCES:
-        if source_name and src.name != source_name:
-            continue
-        tables = src.metadata_cache.get("tables", [])
-        result[src.name] = [
-            {
-                "name": t["name"],
-                "columns": [
-                    {"name": c["name"], "type": c["type"]}
-                    for c in t.get("columns", [])
-                ],
-            }
-            for t in tables
-        ]
-    return result
-
-
-def generate_dynamic_suggestions(limit: int = 3) -> List[Dict[str, str]]:
-    """Generates domain-aware starter questions from the connected database's actual tables/columns."""
-    if not _CONNECTED_SOURCES:
-        return []
-
-    tables = []
-    for src in _CONNECTED_SOURCES:
-        for t in src.metadata_cache.get("tables", []):
-            tables.append((src.name, t))
-
-    if not tables:
-        return []
-
-    numeric_hints = ("int", "num", "dec", "float", "double", "real", "bigint", "smallint", "money")
-    date_hints = ("date", "time", "stamp", "year")
-
-    # Prioritize tables with richer column counts (often the core fact/entity tables)
-    def table_score(item):
-        _, t = item
-        cols = t.get("columns", [])
-        name = t.get("name", "").lower()
-        bonus = 3 if not name.startswith("_") and "log" not in name and "tmp" not in name else 0
-        return bonus + min(len(cols), 12)
-
-    ranked = sorted(tables, key=table_score, reverse=True)
-    suggestions: List[Dict[str, str]] = []
-
-    def pick_columns(cols):
-        num_col = next(
-            (c["name"] for c in cols if any(h in c["type"].lower() for h in numeric_hints) and not c["name"].lower().endswith("_id") and c["name"].lower() != "id"),
-            None,
-        )
-        date_col = next(
-            (c["name"] for c in cols if any(h in c["type"].lower() for h in date_hints) or "date" in c["name"].lower()),
-            None,
-        )
-        cat_col = next(
-            (
-                c["name"]
-                for c in cols
-                if ("char" in c["type"].lower() or "text" in c["type"].lower() or "enum" in c["type"].lower())
-                and not any(s in c["name"].lower() for s in ("_id", "_acc", "_key", "uuid"))
-                and c["name"].lower() not in ("id", "name", "description", "comment", "url")
-            ),
-            next(
-                (
-                    c["name"]
-                    for c in cols
-                    if ("char" in c["type"].lower() or "text" in c["type"].lower() or "enum" in c["type"].lower())
-                    and not c["name"].lower().endswith("_id")
-                ),
-                None,
-            ),
-        )
-        return num_col, date_col, cat_col
-
-    primary_src, primary_tbl = ranked[0]
-    p_name = primary_tbl["name"]
-    p_cols = primary_tbl.get("columns", [])
-    num_col, date_col, cat_col = pick_columns(p_cols)
-
-    # Card 1: Top-N ranking or preview of primary table
-    if num_col:
-        suggestions.append({
-            "kind": "rank",
-            "title": f"Top {p_name}",
-            "subtitle": f"Rank records by {num_col}",
-            "query": f"Show the top 10 rows from {p_name} ordered by {num_col} descending",
-        })
-    else:
-        suggestions.append({
-            "kind": "preview",
-            "title": f"Explore {p_name}",
-            "subtitle": f"Inspect sample records from {p_name}",
-            "query": f"Show the first 10 records from {p_name}",
-        })
-
-    # Card 2: Grouped distribution or time trend on primary/secondary table
-    if cat_col:
-        suggestions.append({
-            "kind": "group",
-            "title": f"{p_name} by {cat_col}",
-            "subtitle": f"Compare counts across {cat_col}",
-            "query": f"Count records in {p_name} grouped by {cat_col} (top 10)",
-        })
-    elif date_col and num_col:
-        suggestions.append({
-            "kind": "trend",
-            "title": f"{num_col} Trend",
-            "subtitle": f"Analyze changes over {date_col}",
-            "query": f"Show {num_col} over {date_col} from {p_name}",
-        })
-    elif len(ranked) > 1:
-        s_name = ranked[1][1]["name"]
-        suggestions.append({
-            "kind": "preview",
-            "title": f"Explore {s_name}",
-            "subtitle": f"Preview top rows from {s_name}",
-            "query": f"Show the first 10 records from {s_name}",
-        })
-
-    # Card 3: Secondary table summary or total count comparison
-    if len(ranked) > 1 and len(suggestions) < limit:
-        s_name = ranked[1][1]["name"]
-        s_num, s_date, s_cat = pick_columns(ranked[1][1].get("columns", []))
-        if s_cat:
-            suggestions.append({
-                "kind": "summary",
-                "title": f"{s_name} Breakdown",
-                "subtitle": f"Distribution by {s_cat}",
-                "query": f"Show top 10 {s_cat} counts in {s_name}",
-            })
-        elif s_num:
-            suggestions.append({
-                "kind": "summary",
-                "title": f"{s_name} Summary",
-                "subtitle": f"Average and max {s_num}",
-                "query": f"What are the count, average, and maximum {s_num} in {s_name}?",
-            })
-        else:
-            suggestions.append({
-                "kind": "summary",
-                "title": f"Count {s_name}",
-                "subtitle": f"Check total records in {s_name}",
-                "query": f"How many total rows are in {s_name}?",
-            })
-    elif len(suggestions) < limit:
-        suggestions.append({
-            "kind": "summary",
-            "title": f"Count {p_name}",
-            "subtitle": f"Total records in {p_name}",
-            "query": f"How many total rows are in {p_name}?",
-        })
-
-    return suggestions[:limit]
 
 
 def remove_data_source(name: str) -> bool:

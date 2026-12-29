@@ -11,7 +11,6 @@ import numpy as np
 import json
 import os
 import re
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
@@ -20,21 +19,6 @@ load_dotenv()
 # Initialize LLM - Groq API (override via GROQ_MODEL env var)
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 llm = ChatGroq(model=GROQ_MODEL, temperature=0.1)
-
-
-def get_llm_model() -> str:
-    return GROQ_MODEL
-
-
-def set_llm_model(model_name: str) -> str:
-    """Switches the active Groq model at runtime without restarting the backend."""
-    global GROQ_MODEL, llm
-    cleaned = (model_name or "").strip()
-    if not cleaned:
-        raise ValueError("Model name cannot be empty.")
-    GROQ_MODEL = cleaned
-    llm = ChatGroq(model=GROQ_MODEL, temperature=0.1)
-    return GROQ_MODEL
 
 
 def _extract_llm_text(content) -> str:
@@ -668,9 +652,7 @@ def execution_agent(state: AgentState) -> AgentState:
         
     state.timeline.append("✓ Execution Agent: Running query")
     
-    t0 = time.perf_counter()
     df = execute_read_query_df(state.sql_query, dialect=state.sql_dialect)
-    state.execution_time_ms = int((time.perf_counter() - t0) * 1000)
     
     if "error" in df.columns:
         state.execution_error = str(df["error"].iloc[0])

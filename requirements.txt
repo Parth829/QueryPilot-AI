@@ -7,7 +7,6 @@ langchain-groq
 python-dotenv
 pydantic
 chromadb
-tokenizers<1.0.0
 sqlglot
 prophet
 xgboost
