@@ -1,11 +1,52 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
+import { X, AlertTriangle, RefreshCw } from 'lucide-react';
 import Sidebar from './components/Sidebar';
-import ChatWorkspace from './components/ChatWorkspace';
+import ChatWorkspace, { clearSavedMessages } from './components/ChatWorkspace';
 import ArtifactPanel from './components/ArtifactPanel';
 import DataSourceWizard from './components/DataSourceWizard';
 import SettingsModal from './components/SettingsModal';
+import ModalDialog from './components/ModalDialog';
+import SortableTable from './components/SortableTable';
 import { API_BASE_URL } from './config';
+
+const PROFILES_KEY = 'analytics_copilot_saved_profiles_v1';
+const STREAMING_KEY = 'analytics_copilot_streaming';
+
+function stripPasswordFromUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.password) parsed.password = '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+function loadSavedProfiles() {
+  try {
+    const raw = localStorage.getItem(PROFILES_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveProfiles(profiles) {
+  try {
+    localStorage.setItem(PROFILES_KEY, JSON.stringify(profiles));
+  } catch {}
+}
+
+function loadStreamingPref() {
+  try {
+    const val = localStorage.getItem(STREAMING_KEY);
+    return val === null ? true : val === 'true';
+  } catch {
+    return true;
+  }
+}
 
 const DataPreviewModal = ({ sourceName, onClose }) => {
   const [data, setData] = useState([]);
@@ -15,253 +56,305 @@ const DataPreviewModal = ({ sourceName, onClose }) => {
   const [error, setError] = useState(null);
 
   useEffect(() => {
+    let cancelled = false;
     const fetchData = async () => {
       setLoading(true);
       setError(null);
       try {
         let url = `${API_BASE_URL}/api/preview?source_name=${encodeURIComponent(sourceName)}`;
         if (activeTable) {
-            url += `&table_name=${encodeURIComponent(activeTable)}`;
+          url += `&table_name=${encodeURIComponent(activeTable)}`;
         }
         const res = await axios.get(url);
+        if (cancelled) return;
         if (res.data.error) {
-            setError(res.data.error);
+          setError(res.data.error);
         } else {
-            setData(res.data.data || []);
-            if (!activeTable && res.data.tables) {
-                setTables(res.data.tables);
-                setActiveTable(res.data.current_table);
-            }
+          setData(res.data.data || []);
+          if (!activeTable && res.data.tables) {
+            setTables(res.data.tables);
+            setActiveTable(res.data.current_table);
+          }
         }
       } catch (e) {
-        console.error(e);
-        setError(e.message);
+        if (!cancelled) setError(e.message);
+      } finally {
+        if (!cancelled) setLoading(false);
       }
-      setLoading(false);
     };
     fetchData();
+    return () => { cancelled = true; };
   }, [sourceName, activeTable]);
 
   return (
-    <div className="modal-overlay" style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.5)', zIndex: 10000, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-      <div className="glass-panel" style={{ width: '90%', maxWidth: '1200px', height: '80vh', display: 'flex', flexDirection: 'column' }}>
-        <div style={{ padding: '24px', borderBottom: '1px solid var(--border-color)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ margin: 0 }}>Data Preview: {sourceName}</h2>
-          <button onClick={onClose} style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', fontSize: '1.5rem' }}>×</button>
+    <ModalDialog onClose={onClose} ariaLabel={`Data Preview: ${sourceName}`} maxWidth="1160px" height="82dvh">
+      <div className="dialog-surface" style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+        <div className="dialog-header">
+          <h2 style={{ margin: 0, fontSize: '1.15rem' }}>Data Preview: {sourceName}</h2>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close data preview">
+            <X size={20} aria-hidden="true" />
+          </button>
         </div>
-        
-        <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
-          {/* Sidebar for Tables */}
-          <div style={{ width: '250px', borderRight: '1px solid var(--border-color)', overflowY: 'auto', backgroundColor: 'rgba(0,0,0,0.2)', padding: '16px 0' }}>
-            <div style={{ padding: '0 20px', marginBottom: '12px', fontSize: '0.8rem', color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '1px' }}>Tables</div>
-            {tables.map(t => (
-              <div 
+
+        <div className="preview-modal-body">
+          <div className="preview-tables-list">
+            <div style={{ padding: '0 16px', marginBottom: '10px', fontSize: '0.72rem', color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.06em', fontWeight: 600 }}>
+              Tables ({tables.length})
+            </div>
+            {tables.map((t) => (
+              <button
+                type="button"
                 key={t}
-                className="nav-item"
-                style={{ 
-                  padding: '10px 20px', cursor: 'pointer', 
-                  backgroundColor: activeTable === t ? 'rgba(59, 130, 246, 0.1)' : 'transparent', 
-                  borderLeft: activeTable === t ? '3px solid var(--accent-primary)' : '3px solid transparent',
-                  wordBreak: 'break-all'
-                }}
+                className={`preview-table-btn ${activeTable === t ? 'active' : ''}`}
                 onClick={() => setActiveTable(t)}
               >
                 {t}
-              </div>
+              </button>
             ))}
           </div>
 
-          {/* Table Content */}
-          <div style={{ flex: 1, overflow: 'auto', backgroundColor: 'var(--bg-dark)', padding: '24px' }}>
+          <div style={{ flex: 1, overflow: 'auto', padding: '20px', minWidth: 0 }}>
             {loading ? (
               <div style={{ textAlign: 'center', padding: '40px', color: 'var(--text-secondary)' }}>Loading data...</div>
             ) : error ? (
-              <div style={{ textAlign: 'center', padding: '40px', color: 'var(--danger)' }}>
+              <div role="alert" style={{ textAlign: 'center', padding: '40px', color: 'var(--danger)' }}>
                 Error: {error}
               </div>
-            ) : !Array.isArray(data) || data.length === 0 ? (
-              <div style={{ textAlign: 'center', padding: '40px', color: 'var(--text-secondary)' }}>No data available in {activeTable}</div>
             ) : (
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
-                <thead>
-                  <tr style={{ backgroundColor: 'rgba(255,255,255,0.02)' }}>
-                    {Object.keys(data[0]).map(k => (
-                      <th key={k} style={{ textAlign: 'left', padding: '12px 16px', borderBottom: '1px solid var(--border-color)', color: 'var(--text-secondary)', fontWeight: 500 }}>{k}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.map((row, i) => (
-                    <tr key={i} style={{ transition: 'background-color 0.2s' }}>
-                      {Object.values(row).map((val, j) => (
-                        <td key={j} style={{ padding: '12px 16px', borderBottom: '1px solid rgba(255,255,255,0.05)', color: 'var(--text-primary)' }}>{String(val)}</td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <SortableTable rows={data} caption={`Preview of ${activeTable || sourceName}`} maxRows={100} />
             )}
           </div>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 };
 
 export default function App() {
   const [activeArtifact, setActiveArtifact] = useState(null);
   const [dataSources, setDataSources] = useState([]);
+  const [schemaOverview, setSchemaOverview] = useState([]);
+  const [suggestedQuestions, setSuggestedQuestions] = useState([]);
+  const [savedProfiles, setSavedProfiles] = useState(loadSavedProfiles);
+  const [dismissedBanner, setDismissedBanner] = useState(false);
+
   const [showWizard, setShowWizard] = useState(false);
+  const [wizardPrefill, setWizardPrefill] = useState(null);
   const [showSettings, setShowSettings] = useState(false);
   const [previewSource, setPreviewSource] = useState(null);
-  const [chatKey, setChatKey] = useState(0); // Used to force-remount ChatWorkspace on 'New Analysis'
+  const [chatKey, setChatKey] = useState(0);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [enableStreaming, setEnableStreaming] = useState(loadStreamingPref);
+  const [insertToken, setInsertToken] = useState(null);
 
-  const [globalQuery, setGlobalQuery] = useState('');
-
-  const fetchSources = async () => {
+  const fetchSourcesAndSchema = useCallback(async () => {
     try {
-      const res = await axios.get(`${API_BASE_URL}/api/sources`);
-      setDataSources(Array.isArray(res.data) ? res.data : []);
+      const [srcRes, schemaRes] = await Promise.all([
+        axios.get(`${API_BASE_URL}/api/sources`),
+        axios.get(`${API_BASE_URL}/api/schema`),
+      ]);
+      setDataSources(Array.isArray(srcRes.data) ? srcRes.data : []);
+      setSchemaOverview(Array.isArray(schemaRes.data?.sources) ? schemaRes.data.sources : []);
+      setSuggestedQuestions(Array.isArray(schemaRes.data?.suggested_questions) ? schemaRes.data.suggested_questions : []);
     } catch (e) {
-      console.error('Failed to fetch data sources', e);
+      console.error('Failed to fetch data sources/schema', e);
     }
-  };
-
-  useEffect(() => {
-    fetchSources();
   }, []);
 
+  useEffect(() => {
+    fetchSourcesAndSchema();
+  }, [fetchSourcesAndSchema]);
+
+  const disconnectedProfiles = savedProfiles.filter(
+    (p) => !dataSources.some((ds) => ds.name === p.name)
+  );
+
   const handleNewAnalysis = () => {
+    clearSavedMessages();
     setActiveArtifact(null);
-    setGlobalQuery('');
-    setChatKey(prev => prev + 1);
+    setChatKey((prev) => prev + 1);
   };
 
-  const handleSourceClick = (sourceName) => {
-    setPreviewSource(sourceName);
+  const handleSourceConnected = (info) => {
+    if (info?.name) {
+      const nextProfile = {
+        name: info.name,
+        type: info.type,
+        connectionHint: stripPasswordFromUrl(info.connectionString),
+      };
+      setSavedProfiles((prev) => {
+        const updated = [nextProfile, ...prev.filter((p) => p.name !== info.name)].slice(0, 5);
+        saveProfiles(updated);
+        return updated;
+      });
+      setDismissedBanner(false);
+    }
+    fetchSourcesAndSchema();
+    if (!info?.keepOpen) {
+      setShowWizard(false);
+      setWizardPrefill(null);
+    }
   };
 
   const handleDisconnectSource = async (sourceName) => {
     try {
       await axios.delete(`${API_BASE_URL}/api/sources/${encodeURIComponent(sourceName)}`);
-      fetchSources();
+      setSavedProfiles((prev) => {
+        const updated = prev.filter((p) => p.name !== sourceName);
+        saveProfiles(updated);
+        return updated;
+      });
+      fetchSourcesAndSchema();
     } catch (e) {
       console.error('Failed to disconnect source', e);
     }
   };
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const handleReconnectClick = (profile) => {
+    setWizardPrefill(profile);
+    setShowWizard(true);
+  };
+
+  const handleDismissProfile = (profileName) => {
+    setSavedProfiles((prev) => {
+      const updated = prev.filter((p) => p.name !== profileName);
+      saveProfiles(updated);
+      return updated;
+    });
+  };
+
+  const handleInsertText = (text) => {
+    setInsertToken({ text, nonce: Date.now() });
+  };
 
   return (
-    <div className="app-container" style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}>
-      
-      {/* Sidebar - Fixed Width */}
-      <div style={{ 
-        width: sidebarOpen ? '280px' : '0px', 
-        flexShrink: 0, 
-        borderRight: sidebarOpen ? '1px solid var(--border-color)' : 'none', 
-        backgroundColor: 'var(--bg-sidebar)',
-        transition: 'width 0.3s ease',
-        overflow: 'hidden'
-      }}>
-        <div style={{ width: '280px', height: '100%' }}>
-          <Sidebar 
-            onNewAnalysis={handleNewAnalysis} 
-            onConnectSource={() => setShowWizard(true)} 
-            dataSources={dataSources} 
-            onSourceClick={handleSourceClick}
+    <div className="app-container">
+      {/* Sidebar */}
+      <aside className={`app-sidebar-wrap ${sidebarOpen ? 'open' : 'closed'}`} aria-label="Sidebar">
+        <div style={{ width: '272px', height: '100%' }}>
+          <Sidebar
+            onNewAnalysis={handleNewAnalysis}
+            onConnectSource={() => {
+              setWizardPrefill(null);
+              setShowWizard(true);
+            }}
+            dataSources={dataSources}
+            schemaOverview={schemaOverview}
+            onSourceClick={setPreviewSource}
+            onInsertText={handleInsertText}
             onDisconnectSource={handleDisconnectSource}
             onSettingsClick={() => setShowSettings(true)}
-            toggleSidebar={() => setSidebarOpen(!sidebarOpen)}
+            toggleSidebar={() => setSidebarOpen(false)}
           />
         </div>
-      </div>
-      
-      {/* Middle Panel - Main Chat Workspace */}
-      <main className="main-content" style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: 0, position: 'relative', backgroundColor: 'var(--bg-dark)' }}>
-        
-        {/* Enterprise Top Navigation */}
-        <header style={{
-          height: '64px',
-          borderBottom: '1px solid var(--border-color)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0 24px',
-          backgroundColor: 'rgba(7, 11, 20, 0.8)',
-          backdropFilter: 'blur(12px)',
-          zIndex: 10
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+      </aside>
+
+      {/* Main Chat Workspace */}
+      <main className="main-content app-main-column">
+        <header className="app-topbar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
             {!sidebarOpen && (
-              <button 
+              <button
+                type="button"
+                className="icon-btn"
                 onClick={() => setSidebarOpen(true)}
-                style={{ 
-                  background: 'transparent', border: '1px solid var(--border-color)', 
-                  color: 'var(--text-primary)', borderRadius: '6px', padding: '6px', 
-                  cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  transition: 'background 0.2s'
-                }}
+                aria-label="Open sidebar"
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                  <line x1="3" y1="12" x2="21" y2="12" />
+                  <line x1="3" y1="6" x2="21" y2="6" />
+                  <line x1="3" y1="18" x2="21" y2="18" />
+                </svg>
               </button>
             )}
 
             {dataSources.length > 0 && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.85rem', color: 'var(--success)' }}>
-                <div style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: 'var(--success)', boxShadow: '0 0 8px var(--success)' }}></div>
-                Active Connection
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.84rem', color: 'var(--success)', fontWeight: 500 }}>
+                <span className="status-dot-success" aria-hidden="true" />
+                {dataSources.length} Active Connection{dataSources.length === 1 ? '' : 's'}
+                {dataSources[0]?.dialect ? ` · ${dataSources[0].dialect}` : ''}
               </div>
             )}
           </div>
-
-
         </header>
 
-        <ChatWorkspace 
-          key={chatKey} 
-          setActiveArtifact={setActiveArtifact} 
-          initialQuery={globalQuery} 
-          hasDataSources={dataSources.length > 0}
-          onConnectSource={() => setShowWizard(true)}
-        />
+        {/* Lost-Connection Reconnect Banner */}
+        {!dismissedBanner && disconnectedProfiles.length > 0 && (
+          <div className="reconnect-banner" role="status">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+              <AlertTriangle size={16} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span style={{ fontSize: '0.86rem' }}>
+                Previous connection <strong>{disconnectedProfiles[0].name}</strong> is no longer active (backend may have restarted).
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ padding: '5px 12px', fontSize: '0.8rem' }}
+                onClick={() => handleReconnectClick(disconnectedProfiles[0])}
+              >
+                <RefreshCw size={13} aria-hidden="true" /> Reconnect
+              </button>
+              <button
+                type="button"
+                className="icon-btn-sm"
+                aria-label="Forget saved connection"
+                onClick={() => handleDismissProfile(disconnectedProfiles[0].name)}
+                title="Dismiss"
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="chat-workspace-container">
+          <ChatWorkspace
+            key={chatKey}
+            setActiveArtifact={setActiveArtifact}
+            hasDataSources={dataSources.length > 0}
+            onConnectSource={() => {
+              setWizardPrefill(null);
+              setShowWizard(true);
+            }}
+            suggestedQuestions={suggestedQuestions}
+            enableStreaming={enableStreaming}
+            insertToken={insertToken}
+          />
+        </div>
       </main>
 
-      {/* Right Panel - Artifacts (Claude Style) */}
+      {/* Right Artifact Panel */}
       {activeArtifact && (
-        <div style={{ 
-          width: '450px', 
-          flexShrink: 0, 
-          borderLeft: '1px solid var(--border-color)', 
-          backgroundColor: 'var(--bg-panel)',
-          display: 'flex',
-          flexDirection: 'column',
-          boxShadow: '-4px 0 15px rgba(0,0,0,0.1)',
-          animation: 'slideInRight 0.3s ease-out'
-        }}>
+        <aside className="app-artifact-panel" aria-label="Charts and data panel">
           <ArtifactPanel artifact={activeArtifact} onClose={() => setActiveArtifact(null)} />
-        </div>
+        </aside>
       )}
 
       {/* Modals */}
       {showWizard && (
-        <DataSourceWizard 
-          onClose={() => setShowWizard(false)} 
-          onComplete={() => {
+        <DataSourceWizard
+          prefill={wizardPrefill}
+          onClose={() => {
             setShowWizard(false);
-            fetchSources();
-          }} 
+            setWizardPrefill(null);
+          }}
+          onComplete={handleSourceConnected}
         />
       )}
-      
+
       {previewSource && (
         <DataPreviewModal sourceName={previewSource} onClose={() => setPreviewSource(null)} />
       )}
 
       {showSettings && (
-        <SettingsModal onClose={() => setShowSettings(false)} />
+        <SettingsModal
+          onClose={() => setShowSettings(false)}
+          enableStreaming={enableStreaming}
+          onChangeStreaming={setEnableStreaming}
+        />
       )}
-
     </div>
   );
 }

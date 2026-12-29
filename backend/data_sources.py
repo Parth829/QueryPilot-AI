@@ -159,6 +159,135 @@ def get_data_sources() -> List[Dict[str, Any]]:
     ]
 
 
+def get_schema_overview() -> List[Dict[str, Any]]:
+    """Returns table/column trees for all connected data sources."""
+    overview = []
+    for src in _CONNECTED_SOURCES:
+        if not src.is_connected:
+            continue
+        tables = [
+            {
+                "name": t["name"],
+                "columns": [{"name": c["name"], "type": c["type"]} for c in t.get("columns", [])],
+            }
+            for t in src.metadata_cache.get("tables", [])
+        ]
+        overview.append({
+            "name": src.name,
+            "type": src.source_type,
+            "dialect": src.dialect_label,
+            "tables": tables,
+        })
+    return overview
+
+
+def generate_starter_questions() -> List[Dict[str, str]]:
+    """Generates up to 3 domain-aware starter questions from the connected schema."""
+    all_tables = []
+    for src in _CONNECTED_SOURCES:
+        if src.is_connected:
+            all_tables.extend(src.metadata_cache.get("tables", []))
+
+    if not all_tables:
+        return []
+
+    def _is_numeric(col_type: str) -> bool:
+        t = (col_type or "").lower()
+        return any(k in t for k in ("int", "float", "double", "decimal", "numeric", "real", "bigint"))
+
+    def _is_text(col_type: str) -> bool:
+        t = (col_type or "").lower()
+        return any(k in t for k in ("char", "text", "enum", "string", "varchar"))
+
+    def _is_date(col_type: str, col_name: str) -> bool:
+        t = (col_type or "").lower()
+        n = (col_name or "").lower()
+        return any(k in t for k in ("date", "time", "year")) or "date" in n or n.endswith("_at")
+
+    suggestions: List[Dict[str, str]] = []
+
+    # 1. Pick a rich table for top-N by a numeric metric (non-ID column preferred)
+    numeric_candidate = None
+    for t in all_tables:
+        cols = t.get("columns", [])
+        num_cols = [c for c in cols if _is_numeric(c["type"]) and "id" not in c["name"].lower() and "acc" not in c["name"].lower()]
+        if num_cols:
+            numeric_candidate = (t, num_cols[0])
+            break
+    if numeric_candidate:
+        t, col = numeric_candidate
+        suggestions.append({
+            "title": f"Top {t['name']} records",
+            "description": f"Rank by highest {col['name']}",
+            "query": f"Show the top 10 records from {t['name']} ordered by {col['name']} descending",
+            "icon": "trending",
+        })
+
+    # 2. Pick a table with a categorical/text column for breakdown/distribution
+    cat_candidate = None
+    for t in all_tables:
+        cols = t.get("columns", [])
+        cat_cols = [
+            c for c in cols
+            if _is_text(c["type"])
+            and not any(skip in c["name"].lower() for skip in ("desc", "comment", "url", "seq", "note", "body", "email", "md5", "sha", "acc"))
+        ]
+        if cat_cols:
+            preferred = next((c for c in cat_cols if any(k in c["name"].lower() for k in ("type", "category", "status", "region", "kind", "class", "group", "author", "name"))), cat_cols[0])
+            cat_candidate = (t, preferred)
+            break
+    if cat_candidate:
+        t, col = cat_candidate
+        suggestions.append({
+            "title": f"{t['name']} breakdown",
+            "description": f"Count distribution by {col['name']}",
+            "query": f"Count records in {t['name']} grouped by {col['name']} (top 10)",
+            "icon": "globe",
+        })
+
+    # 3. Time trend or row-count overview
+    date_candidate = None
+    for t in all_tables:
+        cols = t.get("columns", [])
+        d_cols = [c for c in cols if _is_date(c["type"], c["name"])]
+        if d_cols:
+            date_candidate = (t, d_cols[0])
+            break
+
+    if date_candidate:
+        t, col = date_candidate
+        suggestions.append({
+            "title": f"{t['name']} activity over time",
+            "description": f"Trend based on {col['name']}",
+            "query": f"Show the count of records in {t['name']} over time using {col['name']}",
+            "icon": "trending",
+        })
+    elif len(all_tables) >= 1:
+        t = all_tables[min(1, len(all_tables) - 1)]
+        suggestions.append({
+            "title": f"Explore {t['name']}",
+            "description": f"Preview records from {t['name']} ({len(t.get('columns', []))} columns)",
+            "query": f"Show the first 10 rows from {t['name']}",
+            "icon": "database",
+        })
+
+    # Guarantee 3 cards if we have tables
+    idx = 0
+    while len(suggestions) < 3 and idx < len(all_tables):
+        t = all_tables[idx]
+        q = f"How many total rows are in {t['name']}?"
+        if not any(s["query"] == q for s in suggestions):
+            suggestions.append({
+                "title": f"Count {t['name']}",
+                "description": f"Total records in {t['name']}",
+                "query": q,
+                "icon": "database",
+            })
+        idx += 1
+
+    return suggestions[:3]
+
+
 def remove_data_source(name: str) -> bool:
     global _CONNECTED_SOURCES
     target = next((src for src in _CONNECTED_SOURCES if src.name == name), None)

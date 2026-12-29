@@ -31,8 +31,12 @@ class DashboardConfig(BaseModel):
 
 class ChatResponse(BaseModel):
     answer: str
+    status: str = "success"  # 'success' | 'error' | 'security_blocked' | 'clarification' | 'conversational'
     generated_sql: Optional[str] = None
     execution_plan: Optional[str] = None
+    execution_time_ms: Optional[int] = None
+    row_count: Optional[int] = None
+    sql_warnings: List[str] = Field(default_factory=list)
     forecast: Optional[ForecastResult] = None
     insights: List[Insight] = Field(default_factory=list)
     citations: List[str] = Field(default_factory=list)
@@ -49,6 +53,7 @@ class AgentState(BaseModel):
     
     query: str
     intent: str = "data_query"
+    status: str = "success"
     clarified_query: Optional[str] = None
     query_plan: Optional[str] = None
     schema_context: str = ""
@@ -62,6 +67,7 @@ class AgentState(BaseModel):
     query_results: Optional[List[Dict[str, Any]]] = None
     query_results_df: Optional[Any] = None # Will hold pandas DataFrame
     execution_error: Optional[str] = None
+    execution_time_ms: Optional[int] = None
     retries: int = 0
     forecast_result: Optional[Dict[str, Any]] = None
     insights: List[Dict[str, Any]] = Field(default_factory=list)

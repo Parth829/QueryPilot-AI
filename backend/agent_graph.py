@@ -11,14 +11,63 @@ import numpy as np
 import json
 import os
 import re
+import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
 load_dotenv()
 
 # Initialize LLM - Groq API (override via GROQ_MODEL env var)
+DEFAULT_GROQ_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+]
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 llm = ChatGroq(model=GROQ_MODEL, temperature=0.1)
+
+
+def get_active_model() -> str:
+    return GROQ_MODEL
+
+
+def set_active_model(model_id: str) -> str:
+    """Switches the active Groq model at runtime and updates the module-level llm client."""
+    global GROQ_MODEL, llm
+    cleaned = (model_id or "").strip()
+    if not cleaned:
+        raise ValueError("Model ID cannot be empty.")
+    GROQ_MODEL = cleaned
+    os.environ["GROQ_MODEL"] = cleaned
+    llm = ChatGroq(model=GROQ_MODEL, temperature=0.1)
+    return GROQ_MODEL
+
+
+def list_available_chat_models() -> list:
+    """Fetches active chat-capable Groq models for the configured API key, with safe fallback."""
+    key = os.getenv("GROQ_API_KEY", "").strip().strip('"').strip("'")
+    if not key:
+        return list(DEFAULT_GROQ_MODELS)
+    try:
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {key}", "User-Agent": "analytics-copilot"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as r:
+            data = json.loads(r.read().decode())
+        exclude_substrings = ("whisper", "orpheus", "guard", "safeguard", "tts", "embed")
+        ids = sorted(
+            m["id"]
+            for m in data.get("data", [])
+            if m.get("id") and not any(tok in m["id"].lower() for tok in exclude_substrings)
+        )
+        # Put recommended default first if present
+        ordered = [m for m in DEFAULT_GROQ_MODELS if m in ids]
+        ordered.extend(m for m in ids if m not in ordered)
+        return ordered or list(DEFAULT_GROQ_MODELS)
+    except Exception:
+        return list(DEFAULT_GROQ_MODELS)
 
 
 def _extract_llm_text(content) -> str:
@@ -364,6 +413,7 @@ def clarification_agent(state: AgentState) -> AgentState:
     
     if query_lower in greetings or any(query_lower.startswith(g + " ") or query_lower.startswith(g + "!") for g in greetings):
         state.intent = "conversational"
+        state.status = "conversational"
         state.final_answer = "Hello! I am your Analytics Copilot. Ask me anything about your data — queries, trends, forecasts, and more."
         state.timeline.append("✓ Intent Agent: Conversational greeting detected")
         return state
@@ -398,12 +448,14 @@ Respond in EXACTLY this JSON format:
         
         if intent == "irrelevant":
             state.intent = "irrelevant"
+            state.status = "error"
             state.final_answer = parsed.get("rejection_reason", "This query appears to be unrelated to the connected databases. Please ask a data-related question.")
             state.timeline.append("✓ Intent Agent: Rejected irrelevant query")
             return state
             
         elif intent == "ambiguous" and parsed.get("clarification_questions"):
             state.intent = "needs_clarification"
+            state.status = "clarification"
             state.clarification_questions = parsed["clarification_questions"]
             state.final_answer = "I need a bit more context to give you accurate results. Could you clarify:"
             state.timeline.append("✓ Intent Agent: Ambiguous query — asking for details")
@@ -418,6 +470,7 @@ Respond in EXACTLY this JSON format:
         print(f"Intent LLM error: {e}")
         if _is_fatal_llm_error(e):
             state.intent = "error"
+            state.status = "error"
             state.fatal_error = True
             state.validation_errors = [f"LLM Error: {e}"]
             state.final_answer = (
@@ -652,7 +705,9 @@ def execution_agent(state: AgentState) -> AgentState:
         
     state.timeline.append("✓ Execution Agent: Running query")
     
+    t0 = time.perf_counter()
     df = execute_read_query_df(state.sql_query, dialect=state.sql_dialect)
+    state.execution_time_ms = int((time.perf_counter() - t0) * 1000)
     
     if "error" in df.columns:
         state.execution_error = str(df["error"].iloc[0])
@@ -660,6 +715,7 @@ def execution_agent(state: AgentState) -> AgentState:
     else:
         state.query_results_df = df
         state.query_results = json.loads(df.to_json(orient='records', date_format='iso'))
+        state.timeline.append(f"✓ Execution Agent: Returned {len(df)} row(s) in {state.execution_time_ms} ms")
         
     state.retries += 1
     return state
@@ -868,6 +924,7 @@ def synthesis_agent(state: AgentState) -> AgentState:
         state.has_explainability_potential = bool(target_col and len(potential_features) > 0)
     
     if state.fatal_error:
+        state.status = "error"
         details = ", ".join(state.validation_errors) if state.validation_errors else "Unknown LLM error"
         state.final_answer = (
             f"Unable to reach the configured LLM model (`{GROQ_MODEL}`). "
@@ -875,10 +932,12 @@ def synthesis_agent(state: AgentState) -> AgentState:
             f"**Details:** {details}"
         )
     elif any("Security Violation" in err for err in state.validation_errors):
+        state.status = "security_blocked"
         security_errors = [err for err in state.validation_errors if "Security Violation" in err]
-        state.final_answer = f"🚨 **Security Alert:** Your query was blocked because it violates our safety policies.\n\n**Details:** {', '.join(security_errors)}"
+        state.final_answer = f"Your query was blocked because it violates read-only safety policies.\n\n**Details:** {', '.join(security_errors)}"
     elif state.execution_error or not state.is_valid_sql:
-        error_msg = f"I encountered errors generating the query after {state.retries} attempts.\n"
+        state.status = "error"
+        error_msg = f"I encountered errors generating the query after {state.retries} attempt(s).\n"
         if state.validation_errors:
             error_msg += f"\n**Validation Errors:** {', '.join(state.validation_errors)}"
         if state.execution_error:
@@ -887,6 +946,7 @@ def synthesis_agent(state: AgentState) -> AgentState:
             error_msg += f"\n**Last SQL Attempt:**\n```sql\n{state.sql_query}\n```"
         state.final_answer = error_msg
     else:
+        state.status = "success"
         top_results = state.query_results[:5] if state.query_results else []
         try:
             # Handle non-serializable types in top_results

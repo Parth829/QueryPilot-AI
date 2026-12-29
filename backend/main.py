@@ -3,7 +3,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from .models import ChatRequest, ChatResponse, ForecastResult, Insight
-from .agent_graph import app_graph, AgentState, run_forecast, run_shap_analysis
+from .agent_graph import (
+    app_graph,
+    AgentState,
+    run_forecast,
+    run_shap_analysis,
+    get_active_model,
+    set_active_model,
+    list_available_chat_models,
+)
 import os
 import json
 import asyncio
@@ -33,15 +41,20 @@ def read_root():
 
 def _build_response(result_state: dict) -> dict:
     """Builds the ChatResponse dict from the final graph state."""
+    qr = result_state.get("query_results")
     response = ChatResponse(
         answer=result_state.get("final_answer", "No answer generated."),
+        status=result_state.get("status", "success"),
         generated_sql=result_state.get("sql_query"),
-        execution_plan="Query executed successfully." if result_state.get("query_results") else "Execution skipped or failed.",
+        execution_plan="Query executed successfully." if qr is not None else "Execution skipped or failed.",
+        execution_time_ms=result_state.get("execution_time_ms"),
+        row_count=len(qr) if isinstance(qr, list) else None,
+        sql_warnings=result_state.get("sql_warnings", []),
         insights=[Insight(**i) for i in result_state.get("insights", [])],
         agent_timeline=result_state.get("timeline", []),
         citations=result_state.get("citations", []),
         dashboard=result_state.get("dashboard_layout"),
-        query_results=result_state.get("query_results"),
+        query_results=qr,
         has_forecast_potential=result_state.get("has_forecast_potential", False),
         has_explainability_potential=result_state.get("has_explainability_potential", False),
         clarification_questions=result_state.get("clarification_questions"),
@@ -193,6 +206,32 @@ class DataSourceReq(BaseModel):
 def api_get_sources():
     from .data_sources import get_data_sources
     return get_data_sources()
+
+@app.get("/api/schema")
+def api_get_schema():
+    from .data_sources import get_schema_overview, generate_starter_questions
+    return {
+        "sources": get_schema_overview(),
+        "suggested_questions": generate_starter_questions(),
+    }
+
+class ConfigUpdateReq(BaseModel):
+    groq_model: str
+
+@app.get("/api/config")
+def api_get_config():
+    return {
+        "groq_model": get_active_model(),
+        "available_models": list_available_chat_models(),
+    }
+
+@app.post("/api/config")
+def api_update_config(req: ConfigUpdateReq):
+    try:
+        updated = set_active_model(req.groq_model)
+        return {"status": "ok", "groq_model": updated}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 @app.post("/api/sources")
 def api_add_source(req: DataSourceReq):
