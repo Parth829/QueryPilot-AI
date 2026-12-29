@@ -21,12 +21,14 @@ def map_sqlalchemy_dialect(sa_dialect: str) -> Tuple[str, str]:
 
 
 def _normalize_connection_string(conn_str: str) -> str:
-    """Normalizes common URL schemes for SQLAlchemy 2.0 drivers."""
+    """Normalizes common URL schemes for SQLAlchemy 2.x drivers."""
     cleaned = conn_str.strip()
     if cleaned.startswith("mysql://"):
         return cleaned.replace("mysql://", "mysql+pymysql://", 1)
     if cleaned.startswith("postgres://"):
-        return cleaned.replace("postgres://", "postgresql://", 1)
+        return cleaned.replace("postgres://", "postgresql+psycopg2://", 1)
+    if cleaned.startswith("postgresql://"):
+        return cleaned.replace("postgresql://", "postgresql+psycopg2://", 1)
     return cleaned
 
 
