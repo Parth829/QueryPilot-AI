@@ -307,7 +307,9 @@ def api_add_source(req: DataSourceReq):
     from .data_sources import add_data_source
     result = add_data_source(req.name, req.source_type, req.connection_string)
     if not result.get("success"):
-        raise HTTPException(status_code=400, detail=result.get("error", "Failed to connect"))
+        err_msg = result.get("error", "Failed to connect")
+        print(f"[POST /api/sources] name='{req.name}' type='{req.source_type}' failed: {err_msg}")
+        raise HTTPException(status_code=400, detail=err_msg)
     return {"status": "ok", "stats": result.get("stats")}
 
 @app.delete("/api/sources/{source_name}")
