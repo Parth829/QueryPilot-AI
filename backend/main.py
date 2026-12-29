@@ -13,7 +13,7 @@ app = FastAPI(title="Enterprise Agentic AI Analytics Copilot API")
 allowed_origins_env = os.environ.get("ALLOWED_ORIGINS")
 if allowed_origins_env:
     origins = [origin.strip() for origin in allowed_origins_env.split(",") if origin.strip()]
-    allow_credentials = True
+    allow_credentials = "*" not in origins
 else:
     origins = ["*"]
     allow_credentials = False
@@ -33,19 +33,47 @@ def read_root():
 
 def _build_response(result_state: dict) -> dict:
     """Builds the ChatResponse dict from the final graph state."""
+    validation_errors = result_state.get("validation_errors") or []
+    fatal_error = bool(result_state.get("fatal_error", False))
+    execution_error = result_state.get("execution_error")
+    intent = result_state.get("intent", "data_query")
+    is_security_error = any("Security Violation" in err for err in validation_errors)
+    is_sql_error = intent not in ("conversational", "needs_clarification", "irrelevant") and (
+        bool(execution_error) or not result_state.get("is_valid_sql", False)
+    )
+
+    error_type = None
+    is_error = False
+    if fatal_error or intent == "error":
+        is_error = True
+        error_type = "fatal_llm"
+    elif is_security_error:
+        is_error = True
+        error_type = "security"
+    elif is_sql_error:
+        is_error = True
+        error_type = "sql"
+
+    query_results = result_state.get("query_results")
+
     response = ChatResponse(
         answer=result_state.get("final_answer", "No answer generated."),
         generated_sql=result_state.get("sql_query"),
-        execution_plan="Query executed successfully." if result_state.get("query_results") else "Execution skipped or failed.",
+        execution_plan="Query executed successfully." if query_results is not None and not is_error else "Execution skipped or failed.",
         insights=[Insight(**i) for i in result_state.get("insights", [])],
         agent_timeline=result_state.get("timeline", []),
         citations=result_state.get("citations", []),
         dashboard=result_state.get("dashboard_layout"),
-        query_results=result_state.get("query_results"),
+        query_results=query_results,
         has_forecast_potential=result_state.get("has_forecast_potential", False),
         has_explainability_potential=result_state.get("has_explainability_potential", False),
         clarification_questions=result_state.get("clarification_questions"),
         business_context=result_state.get("business_context"),
+        is_error=is_error,
+        error_type=error_type,
+        sql_warnings=result_state.get("sql_warnings", []),
+        execution_time_ms=result_state.get("execution_time_ms"),
+        row_count=len(query_results) if isinstance(query_results, list) else None,
     )
     
     if result_state.get("forecast_result"):
@@ -61,7 +89,7 @@ def _build_response(result_state: dict) -> dict:
 async def chat_endpoint(request: ChatRequest):
     try:
         initial_state = AgentState(query=request.query)
-        result_state = app_graph.invoke(initial_state)
+        result_state = await asyncio.to_thread(app_graph.invoke, initial_state)
         return _build_response(result_state)
     except Exception as e:
         import traceback
@@ -73,12 +101,12 @@ async def chat_endpoint(request: ChatRequest):
 # SSE Streaming endpoint — streams agent progress in real-time
 # ============================================================
 @app.post("/api/chat/stream")
-async def chat_stream_endpoint(request: ChatRequest):
-    async def event_generator():
+def chat_stream_endpoint(request: ChatRequest):
+    def event_generator():
         try:
             initial_state = AgentState(query=request.query)
             
-            # Stream node-by-node using LangGraph's stream method
+            # Stream node-by-node using LangGraph's stream method in a worker thread
             last_timeline_len = 0
             final_state = None
             
@@ -193,6 +221,86 @@ class DataSourceReq(BaseModel):
 def api_get_sources():
     from .data_sources import get_data_sources
     return get_data_sources()
+
+
+@app.get("/api/schema")
+def api_get_schema(source_name: str = None):
+    from .data_sources import get_schema_summary
+    return get_schema_summary(source_name=source_name)
+
+
+@app.get("/api/suggestions")
+def api_get_suggestions():
+    from .data_sources import generate_dynamic_suggestions
+    return {"suggestions": generate_dynamic_suggestions(limit=3)}
+
+
+_MODEL_CACHE = {"models": None}
+_PREFERRED_TEXT_MODELS = [
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+]
+_NON_CHAT_PREFIXES = ("whisper-", "canopylabs/", "meta-llama/llama-prompt-guard", "openai/gpt-oss-safeguard")
+
+
+def _fetch_available_groq_models() -> list:
+    if _MODEL_CACHE["models"]:
+        return _MODEL_CACHE["models"]
+    api_key = os.environ.get("GROQ_API_KEY", "").strip().strip('"').strip("'")
+    if not api_key:
+        return list(_PREFERRED_TEXT_MODELS)
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {api_key}", "User-Agent": "python"},
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode())
+        chat_models = [
+            m["id"] for m in data.get("data", [])
+            if m.get("id") and not m["id"].startswith(_NON_CHAT_PREFIXES)
+        ]
+        ordered = [m for m in _PREFERRED_TEXT_MODELS if m in chat_models] + sorted(
+            m for m in chat_models if m not in _PREFERRED_TEXT_MODELS
+        )
+        if ordered:
+            _MODEL_CACHE["models"] = ordered
+            return ordered
+    except Exception:
+        pass
+    return list(_PREFERRED_TEXT_MODELS)
+
+
+class SettingsReq(BaseModel):
+    groq_model: str
+
+
+@app.get("/api/settings")
+def api_get_settings():
+    from .agent_graph import get_llm_model
+    models = _fetch_available_groq_models()
+    current = get_llm_model()
+    if current not in models:
+        models = [current] + models
+    return {
+        "groq_model": current,
+        "available_models": models,
+    }
+
+
+@app.post("/api/settings")
+def api_update_settings(req: SettingsReq):
+    from .agent_graph import set_llm_model
+    available = _fetch_available_groq_models()
+    if available and req.groq_model not in available:
+        raise HTTPException(status_code=400, detail=f"Model '{req.groq_model}' is not available on this Groq API key.")
+    try:
+        updated = set_llm_model(req.groq_model)
+        return {"status": "ok", "groq_model": updated}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 @app.post("/api/sources")
 def api_add_source(req: DataSourceReq):

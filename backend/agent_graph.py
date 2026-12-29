@@ -5,17 +5,89 @@ import sqlglot
 from .models import AgentState
 from .vector_store import get_all_schema_context, get_table_metadata
 from .database import execute_read_query, execute_read_query_df
+from .data_sources import get_active_dialect, get_active_source_names
 import pandas as pd
 import numpy as np
 import json
 import os
+import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# Initialize LLM - Groq API
-llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0.1)
+# Initialize LLM - Groq API (override via GROQ_MODEL env var)
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+llm = ChatGroq(model=GROQ_MODEL, temperature=0.1)
+
+
+def get_llm_model() -> str:
+    return GROQ_MODEL
+
+
+def set_llm_model(model_name: str) -> str:
+    """Switches the active Groq model at runtime without restarting the backend."""
+    global GROQ_MODEL, llm
+    cleaned = (model_name or "").strip()
+    if not cleaned:
+        raise ValueError("Model name cannot be empty.")
+    GROQ_MODEL = cleaned
+    llm = ChatGroq(model=GROQ_MODEL, temperature=0.1)
+    return GROQ_MODEL
+
+
+def _extract_llm_text(content) -> str:
+    """Safely extracts plain text from an LLM response and removes <think> blocks."""
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+        text = "\n".join(parts)
+    else:
+        text = str(content or "")
+    text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
+def _is_fatal_llm_error(err) -> bool:
+    """Returns True for non-retryable LLM API/configuration errors."""
+    msg = str(err).lower()
+    fatal_markers = (
+        "model_not_found",
+        "invalid_api_key",
+        "authentication_error",
+        "permission_error",
+        "not_found_error",
+        "error code: 401",
+        "error code: 403",
+        "error code: 404",
+        "decommissioned",
+    )
+    return any(marker in msg for marker in fatal_markers)
+
+
+def _dialect_specific_rules(sql_dialect: str) -> str:
+    """Returns extra syntax guidance tailored to the active SQL dialect."""
+    if sql_dialect == "mysql":
+        return (
+            "- MySQL rules: Do NOT use PostgreSQL syntax like ILIKE, ::type casts, DATE_TRUNC, or NULLS LAST. "
+            "Use backticks (`) around reserved identifiers if needed, IFNULL/COALESCE, and DATE_FORMAT/DATE_SUB for dates."
+        )
+    if sql_dialect == "sqlite":
+        return (
+            "- SQLite rules: Do NOT use ILIKE, ::type casts, or DATE_TRUNC. "
+            "Use strftime() for date operations and double quotes for identifiers if needed."
+        )
+    if sql_dialect == "tsql":
+        return (
+            "- SQL Server rules: Use TOP N instead of LIMIT N, square brackets [col] for reserved names, "
+            "and GETDATE()/DATEADD() for dates."
+        )
+    return "- Use standard dialect-appropriate quoting and date/string functions."
 
 # ============================================================
 # Standalone ML functions (called on-demand from API endpoints)
@@ -77,7 +149,7 @@ def run_forecast(sql_query: str, query: str) -> dict:
         return {"error": "Could not execute query for forecasting."}
     
     try:
-        date_col = next((c for c in df.columns if 'date' in c.lower() or df[c].dtype == 'datetime64[ns]'), None)
+        date_col = next((c for c in df.columns if 'date' in c.lower() or pd.api.types.is_datetime64_any_dtype(df[c])), None)
         numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
         metric_col = next((c for c in numeric_cols if 'id' not in c.lower()), None)
         
@@ -308,8 +380,12 @@ def clarification_agent(state: AgentState) -> AgentState:
     
     if query_lower in greetings or any(query_lower.startswith(g + " ") or query_lower.startswith(g + "!") for g in greetings):
         state.intent = "conversational"
-        state.final_answer = "Hello! I am your Analytics Copilot. Ask me anything about your data — sales, revenue, trends, forecasts, and more."
-    schema_context = get_all_schema_context()
+        state.final_answer = "Hello! I am your Analytics Copilot. Ask me anything about your data — queries, trends, forecasts, and more."
+        state.timeline.append("✓ Intent Agent: Conversational greeting detected")
+        return state
+
+    active_sources = get_active_source_names()
+    schema_context = get_all_schema_context(active_sources=active_sources)
     
     prompt = f"""You are an enterprise BI assistant. The user sent the following message:
 "{state.query}"
@@ -318,8 +394,8 @@ Available data:
 {schema_context}
 
 Your job is to classify this message into one of three categories:
-1. "irrelevant": The message is completely unrelated to business analytics (e.g. pasting error traces, code snippets, casual chat, random characters).
-2. "ambiguous": The message is a data request but is SO VAGUE you genuinely cannot write any reasonable SQL for it (e.g. "sales", "report").
+1. "irrelevant": The message is completely unrelated to the connected data or analytics (e.g. pasting error traces, code snippets, casual chat, random characters).
+2. "ambiguous": The message is a data request but is SO VAGUE you genuinely cannot write any reasonable SQL for it (e.g. "show data", "report").
 3. "data_query": A valid data/analytics question (even if it lacks a time range, as long as a metric/entity is mentioned).
 
 Respond in EXACTLY this JSON format:
@@ -332,13 +408,13 @@ Respond in EXACTLY this JSON format:
 
     try:
         resp = llm.invoke([HumanMessage(content=prompt)])
-        content = resp.content.replace('```json', '').replace('```', '').strip()
+        content = _extract_llm_text(resp.content).replace('```json', '').replace('```', '').strip()
         parsed = json.loads(content)
         intent = parsed.get("intent", "data_query")
         
         if intent == "irrelevant":
             state.intent = "irrelevant"
-            state.final_answer = parsed.get("rejection_reason", "This query appears to be unrelated to business analytics or our connected databases. Please ask a data-related question.")
+            state.final_answer = parsed.get("rejection_reason", "This query appears to be unrelated to the connected databases. Please ask a data-related question.")
             state.timeline.append("✓ Intent Agent: Rejected irrelevant query")
             return state
             
@@ -356,6 +432,17 @@ Respond in EXACTLY this JSON format:
             
     except Exception as e:
         print(f"Intent LLM error: {e}")
+        if _is_fatal_llm_error(e):
+            state.intent = "error"
+            state.fatal_error = True
+            state.validation_errors = [f"LLM Error: {e}"]
+            state.final_answer = (
+                f"Unable to reach the configured LLM model (`{GROQ_MODEL}`). "
+                f"Please verify `GROQ_MODEL` and `GROQ_API_KEY` in your `.env` file.\n\n"
+                f"**Details:** {e}"
+            )
+            state.timeline.append("✗ Intent Agent: Fatal LLM configuration error")
+            return state
         state.intent = "data_query"
         state.clarified_query = state.query
         state.timeline.append("✓ Intent Agent: Data query detected (fallback)")
@@ -363,15 +450,22 @@ Respond in EXACTLY this JSON format:
     return state
 
 def schema_discovery_agent(state: AgentState) -> AgentState:
-    state.timeline.append("✓ Schema Discovery Agent: Retrieving metadata (cached)")
-    state.schema_context = get_all_schema_context()
+    dialect, dialect_label = get_active_dialect()
+    active_sources = get_active_source_names()
+    state.sql_dialect = dialect
+    state.sql_dialect_label = dialect_label
+    state.schema_context = get_all_schema_context(active_sources=active_sources)
+    state.timeline.append(f"✓ Schema Discovery Agent: Loaded metadata ({dialect_label})")
     return state
 
 def plan_and_generate_sql_agent(state: AgentState) -> AgentState:
     """
     Merged agent: creates a query plan AND generates SQL in a single LLM call.
     """
-    state.timeline.append(f"✓ Plan & SQL Agent: Planning and writing query (Attempt {state.retries + 1})")
+    if state.fatal_error:
+        return state
+
+    state.timeline.append(f"✓ Plan & SQL Agent: Planning and writing {state.sql_dialect_label} query (Attempt {state.retries + 1})")
     
     error_context = ""
     if state.validation_errors or state.execution_error:
@@ -383,9 +477,10 @@ def plan_and_generate_sql_agent(state: AgentState) -> AgentState:
         Please correct the SQL query to resolve these errors.
         """
 
-    prompt = f"""You are an expert PostgreSQL data analyst.
+    dialect_rules = _dialect_specific_rules(state.sql_dialect)
+    prompt = f"""You are an expert {state.sql_dialect_label} data analyst.
 
-TASK: Answer the following business question by:
+TASK: Answer the following business/data question by:
 1. First, briefly outline your query plan (2-3 bullet points).
 2. Then, write the SQL query.
 
@@ -399,8 +494,9 @@ SELECT ...
 
 RULES:
 - Only use tables and columns from the schema context below.
-- Write valid PostgreSQL syntax.
-- The SQL must be a SELECT query only.
+- Write valid {state.sql_dialect_label} syntax.
+{dialect_rules}
+- The SQL must be a read-only SELECT query only (CTEs with WITH and UNIONs are allowed).
 - Always include an ORDER BY clause (usually descending) when aggregating or grouping data so the results are logically sorted.
 - Do NOT append a LIMIT clause unless the user explicitly asks for a specific number of records (e.g. 'top 5', 'first 10').
 - IMPORTANT: If the user asks for a forecast, trend, or prediction, DO NOT try to write complex SQL to calculate moving averages or linear regressions. Simply write a basic SELECT query to fetch the historical time-series data (e.g. daily/monthly metrics) that the python forecasting engine will need.
@@ -415,7 +511,7 @@ Business Question:
     
     try:
         response = llm.invoke([HumanMessage(content=prompt)])
-        content = response.content.strip()
+        content = _extract_llm_text(response.content)
         
         if '---SQL---' in content:
             parts = content.split('---SQL---', 1)
@@ -425,107 +521,133 @@ Business Question:
             state.query_plan = "Direct SQL generation"
             sql = content
         
-        sql = sql.replace('```sql', '').replace('```', '').strip()
+        sql = re.sub(r"^```sql\s*", "", sql, flags=re.IGNORECASE)
+        sql = re.sub(r"^```\s*", "", sql)
+        sql = re.sub(r"\s*```$", "", sql).strip()
         state.sql_query = sql
         state.validation_errors = []
+        state.sql_warnings = []
         state.execution_error = None
         state.is_valid_sql = False
     except Exception as e:
-        state.validation_errors.append(f"LLM Error: {e}")
+        err_msg = f"LLM Error: {e}"
+        if _is_fatal_llm_error(e):
+            state.fatal_error = True
+            state.validation_errors = [err_msg]
+        else:
+            state.validation_errors.append(err_msg)
         state.sql_query = ""
+        state.is_valid_sql = False
         
     return state
 
 
 def sql_guard_agent(state: AgentState) -> AgentState:
     """
-    Enhanced SQL Guard with 3 validation stages:
-    1. Syntax validation (SQLGlot)
-    2. Security validation (block DML)
-    3. Schema validation (verify tables/columns exist)
-    4. Cost/pattern validation (dangerous patterns)
+    Enhanced SQL Guard with 4 validation stages:
+    1. Syntax & single-statement validation (SQLGlot with active dialect)
+    2. Security validation (AST-level DML/DDL blocking)
+    3. Schema validation (verify tables exist, excluding CTE aliases)
+    4. Cost/pattern validation (auto-LIMIT SELECT * safely via AST)
     """
     state.timeline.append("✓ SQL Guard Agent: Validating query")
     
-    if state.validation_errors:
+    if state.fatal_error or state.validation_errors:
         return state
     
-    sql = state.sql_query
+    sql = (state.sql_query or "").strip()
     if not sql:
         state.validation_errors.append("No SQL generated.")
         return state
     
-    # --- Stage 1: Syntax Validation ---
+    dialect = state.sql_dialect or "postgres"
+    read_only_types = (sqlglot.exp.Select, sqlglot.exp.Union)
+    for opt_name in ("Intersect", "Except"):
+        opt_cls = getattr(sqlglot.exp, opt_name, None)
+        if opt_cls is not None:
+            read_only_types = read_only_types + (opt_cls,)
+
+    # --- Stage 1: Syntax & Single-Statement Validation ---
     try:
-        parsed = sqlglot.parse_one(sql, read="postgres")
-        if not isinstance(parsed, sqlglot.exp.Select):
+        statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
+        if len(statements) == 0:
+            state.validation_errors.append("No valid SQL statement found.")
+            return state
+        if len(statements) > 1:
+            state.validation_errors.append("Security Violation: Multiple SQL statements are not allowed.")
+            return state
+        parsed = statements[0]
+        if not isinstance(parsed, read_only_types):
             state.validation_errors.append("Security Violation: Only SELECT queries are allowed.")
             return state
     except sqlglot.errors.ParseError as e:
-        state.validation_errors.append(f"Syntax Error: {e}")
+        state.validation_errors.append(f"Syntax Error ({state.sql_dialect_label}): {e}")
         return state
     
-    # --- Stage 2: Security Validation ---
-    forbidden = ['insert', 'update', 'delete', 'drop', 'truncate', 'alter', 'grant', 'revoke']
-    sql_lower = sql.lower()
-    for word in forbidden:
-        if f" {word} " in f" {sql_lower} ":
-            state.validation_errors.append(f"Security Violation: '{word}' is not allowed.")
-            return state
+    # --- Stage 2: AST-Level Security Validation ---
+    forbidden_types = tuple(
+        cls for name in ("Insert", "Update", "Delete", "Drop", "Create", "Alter", "Command", "Grant", "Revoke", "TruncateTable")
+        if (cls := getattr(sqlglot.exp, name, None)) is not None
+    )
+    if forbidden_types:
+        for node in parsed.walk():
+            if isinstance(node, forbidden_types):
+                state.validation_errors.append(f"Security Violation: '{node.key.upper()}' statements are not allowed.")
+                return state
     
-    # --- Stage 3: Schema Validation (verify tables/columns exist) ---
-    table_meta = get_table_metadata()
+    # --- Stage 3: Schema Validation (verify tables exist, ignore CTE aliases) ---
+    active_sources = get_active_source_names()
+    table_meta = get_table_metadata(active_sources=active_sources)
     if table_meta:
-        # Extract table references from AST
         try:
+            cte_aliases = {
+                cte.alias_or_name.lower()
+                for cte in parsed.find_all(sqlglot.exp.CTE)
+                if cte.alias_or_name
+            }
             referenced_tables = set()
             for table in parsed.find_all(sqlglot.exp.Table):
                 tname = table.name.lower() if table.name else None
-                if tname:
+                if tname and tname not in cte_aliases:
                     referenced_tables.add(tname)
             
             known_tables = {t.lower() for t in table_meta.keys()}
             unknown_tables = referenced_tables - known_tables
             if unknown_tables:
+                sample_tables = list(table_meta.keys())[:25]
+                extra = f" (showing first 25 of {len(table_meta)})" if len(table_meta) > 25 else ""
                 state.validation_errors.append(
-                    f"Schema Error: Table(s) {unknown_tables} do not exist. "
-                    f"Available tables: {list(table_meta.keys())}"
+                    f"Schema Error: Table(s) {sorted(unknown_tables)} do not exist. "
+                    f"Available tables{extra}: {sample_tables}"
                 )
                 return state
             
-            # Extract column references and verify
+            # Extract column references and emit non-fatal warnings separately
             all_known_columns = set()
             for meta in table_meta.values():
                 all_known_columns.update(c.lower() for c in meta.get("columns", []))
             
             for col in parsed.find_all(sqlglot.exp.Column):
                 col_name = col.name.lower() if col.name else None
-                if col_name and col_name not in all_known_columns:
-                    # Don't flag aliases or computed columns
-                    if col_name not in ('*',):
-                        state.validation_errors.append(
-                            f"Schema Warning: Column '{col_name}' not found in known schema. "
-                            f"This may cause an execution error."
-                        )
-                        # Don't hard-fail — let DB try it (could be an alias)
-                        break
+                if col_name and col_name not in all_known_columns and col_name != '*':
+                    state.sql_warnings.append(
+                        f"Column '{col_name}' not found in known schema metadata (may be an alias)."
+                    )
+                    break
         except Exception as e:
             print(f"Schema validation warning: {e}")
     
     # --- Stage 4: Cost/Pattern Validation ---
     try:
-        sql_upper = sql.upper().strip()
-        
-        # Check for SELECT * without LIMIT
         has_star = any(isinstance(expr, sqlglot.exp.Star) for expr in parsed.find_all(sqlglot.exp.Star))
-        has_limit = parsed.find(sqlglot.exp.Limit) is not None
+        has_limit = parsed.args.get("limit") is not None
         
-        if has_star and not has_limit:
-            # Auto-add LIMIT 1000 for safety
-            state.sql_query = sql.rstrip(';') + " LIMIT 1000"
-            state.timeline.append("⚠ SQL Guard: Added LIMIT 1000 to SELECT * query for safety")
+        if has_star and not has_limit and isinstance(parsed, sqlglot.exp.Select):
+            # Auto-add LIMIT 1000 safely via AST for dialects that support LIMIT
+            if dialect in ("mysql", "postgres", "sqlite", "bigquery", "snowflake"):
+                state.sql_query = parsed.limit(1000).sql(dialect=dialect)
+                state.timeline.append("⚠ SQL Guard: Added LIMIT 1000 to SELECT * query for safety")
         
-        # Check for missing WHERE clause (potential full table scan)
         has_where = parsed.find(sqlglot.exp.Where) is not None
         has_group = parsed.find(sqlglot.exp.Group) is not None
         if not has_where and not has_group and not has_limit:
@@ -538,13 +660,17 @@ def sql_guard_agent(state: AgentState) -> AgentState:
 
 
 def execution_agent(state: AgentState) -> AgentState:
+    if state.fatal_error:
+        return state
     if not state.is_valid_sql:
         state.retries += 1
         return state
         
     state.timeline.append("✓ Execution Agent: Running query")
     
-    df = execute_read_query_df(state.sql_query)
+    t0 = time.perf_counter()
+    df = execute_read_query_df(state.sql_query, dialect=state.sql_dialect)
+    state.execution_time_ms = int((time.perf_counter() - t0) * 1000)
     
     if "error" in df.columns:
         state.execution_error = str(df["error"].iloc[0])
@@ -690,7 +816,7 @@ Return ONLY a valid JSON object matching this schema:
     ]
 }}"""
         resp = llm.invoke([HumanMessage(content=prompt)])
-        content = resp.content.replace('```json', '').replace('```', '').strip()
+        content = _extract_llm_text(resp.content).replace('```json', '').replace('```', '').strip()
         dashboard = json.loads(content)
         return {"dashboard_layout": dashboard, "timeline_entry": "✓ Dashboard Agent: Generated layout"}
     except Exception as e:
@@ -759,7 +885,14 @@ def synthesis_agent(state: AgentState) -> AgentState:
         potential_features = [c for c in df.columns if c != target_col and c.lower() not in ['id', 'product_id', 'date']]
         state.has_explainability_potential = bool(target_col and len(potential_features) > 0)
     
-    if any("Security Violation" in err for err in state.validation_errors):
+    if state.fatal_error:
+        details = ", ".join(state.validation_errors) if state.validation_errors else "Unknown LLM error"
+        state.final_answer = (
+            f"Unable to reach the configured LLM model (`{GROQ_MODEL}`). "
+            f"Please check `GROQ_MODEL` and `GROQ_API_KEY` in your `.env` file.\n\n"
+            f"**Details:** {details}"
+        )
+    elif any("Security Violation" in err for err in state.validation_errors):
         security_errors = [err for err in state.validation_errors if "Security Violation" in err]
         state.final_answer = f"🚨 **Security Alert:** Your query was blocked because it violates our safety policies.\n\n**Details:** {', '.join(security_errors)}"
     elif state.execution_error or not state.is_valid_sql:
@@ -785,19 +918,18 @@ INSTRUCTIONS:
 1. If the user's question is simply asking to view, list, or show records/data (e.g., "show top 5 records", "which department takes the highest salary"), DO NOT write an executive summary that just repeats the data rows in text form. Instead, simply respond with a very brief conversational intro like: "Here are the records you requested." or "I've pulled the top 5 records for you below."
 2. If the user is asking an analytical question (e.g. "why did revenue drop?", "compare regional sales"), return a concise, executive-level summary in 2-3 sentences. BE SPECIFIC and quote the actual data (e.g. product names, regions, numbers)."""
             resp = llm.invoke([HumanMessage(content=prompt)])
-            state.final_answer = resp.content
+            state.final_answer = _extract_llm_text(resp.content)
         except Exception as e:
             import traceback
             traceback.print_exc()
             # If there are no insights or dashboard, use a simple fallback
-            if not state.insights and not state.dashboard:
+            if not state.insights and not state.dashboard_layout:
                 state.final_answer = "Here are the requested records below."
             else:
                 state.final_answer = "Analysis complete. See charts and insights below."
             
         # Extract Business Context (RAG text) for the used tables
-        from .vector_store import get_table_metadata
-        tables_meta = get_table_metadata()
+        tables_meta = get_table_metadata(active_sources=get_active_source_names())
         business_context = []
         if state.sql_query:
             sql_lower = state.sql_query.lower()
@@ -815,14 +947,14 @@ INSTRUCTIONS:
 
 # --- Routing Logic ---
 def route_after_clarify(state: AgentState) -> str:
-    if state.intent in ["conversational", "needs_clarification", "irrelevant"]:
+    if state.intent in ["conversational", "needs_clarification", "irrelevant", "error"] or state.fatal_error:
         return "end"
     return "schema"
 
 def should_retry(state: AgentState) -> str:
     if state.is_valid_sql and state.execution_error is None:
         return "post_analysis"
-    elif any("Security Violation" in err for err in state.validation_errors):
+    elif state.fatal_error or any("Security Violation" in err for err in state.validation_errors) or any("LLM Error:" in err for err in state.validation_errors):
         return "synthesize"
     elif state.retries < 3:
         return "plan_and_sql"

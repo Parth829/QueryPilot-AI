@@ -43,6 +43,11 @@ class ChatResponse(BaseModel):
     has_explainability_potential: bool = False
     clarification_questions: Optional[List[str]] = None
     business_context: Optional[List[Dict[str, str]]] = None
+    is_error: bool = False
+    error_type: Optional[str] = None  # "fatal_llm" | "security" | "sql"
+    sql_warnings: List[str] = Field(default_factory=list)
+    execution_time_ms: Optional[int] = None
+    row_count: Optional[int] = None
 
 class AgentState(BaseModel):
     model_config = {"arbitrary_types_allowed": True}
@@ -52,19 +57,29 @@ class AgentState(BaseModel):
     clarified_query: Optional[str] = None
     query_plan: Optional[str] = None
     schema_context: str = ""
+    sql_dialect: str = "postgres"
+    sql_dialect_label: str = "PostgreSQL"
     sql_query: Optional[str] = None
     is_valid_sql: bool = False
-    validation_errors: List[str] = []
+    fatal_error: bool = False
+    validation_errors: List[str] = Field(default_factory=list)
+    sql_warnings: List[str] = Field(default_factory=list)
     query_results: Optional[List[Dict[str, Any]]] = None
     query_results_df: Optional[Any] = None # Will hold pandas DataFrame
     execution_error: Optional[str] = None
+    execution_time_ms: Optional[int] = None
     retries: int = 0
     forecast_result: Optional[Dict[str, Any]] = None
-    insights: List[Dict[str, Any]] = []
+    insights: List[Dict[str, Any]] = Field(default_factory=list)
     dashboard_layout: Optional[Dict[str, Any]] = None
-    timeline: List[str] = []
+    timeline: List[str] = Field(default_factory=list)
     final_answer: Optional[str] = None
     has_forecast_potential: bool = False
     has_explainability_potential: bool = False
     clarification_questions: Optional[List[str]] = None
     business_context: Optional[List[Dict[str, str]]] = None
+    is_error: bool = False
+    error_type: Optional[str] = None  # "fatal_llm" | "security" | "sql"
+    sql_warnings: List[str] = Field(default_factory=list)
+    execution_time_ms: Optional[int] = None
+    row_count: Optional[int] = None

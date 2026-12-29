@@ -63,6 +63,8 @@ export default function DataSources() {
                   <option value="snowflake">Snowflake</option>
                   <option value="bigquery">BigQuery</option>
                   <option value="postgresql">PostgreSQL</option>
+                  <option value="mysql">MySQL</option>
+                  <option value="sqlite">SQLite</option>
                   <option value="delta_lake">Delta Lake</option>
                 </select>
               </div>

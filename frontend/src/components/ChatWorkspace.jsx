@@ -1,21 +1,211 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import axios from 'axios';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Send, FileDown, CheckCircle, AlertTriangle, TrendingUp, Brain, Loader2, HelpCircle, ChevronDown, ChevronRight, BarChart3, Box, Users, Globe, DollarSign, Database, ShieldCheck, Cpu } from 'lucide-react';
-import DashboardRenderer from './DashboardRenderer';
+import {
+  Send, CheckCircle, AlertTriangle, TrendingUp, Brain, Loader2, HelpCircle,
+  ChevronDown, ChevronRight, BarChart3, Database, ShieldAlert, Copy, Check,
+  RotateCcw, Search, ArrowUpDown, Clock, Table2, Sparkles
+} from 'lucide-react';
 import { API_BASE_URL } from '../config';
 
-export default function ChatWorkspace({ setActiveArtifact, initialQuery, hasDataSources, onConnectSource }) {
-  const [messages, setMessages] = useState([]);
+const CHAT_STORAGE_KEY = 'querypilot_chat_messages_v1';
+
+function loadSavedMessages() {
+  try {
+    const raw = localStorage.getItem(CHAT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveMessagesSafely(msgs) {
+  try {
+    // Cap stored rows per message to avoid exceeding localStorage quota
+    const trimmed = msgs.slice(-30).map((m) => {
+      if (!m?.data?.query_results || m.data.query_results.length <= 50) return m;
+      return {
+        ...m,
+        data: {
+          ...m.data,
+          query_results: m.data.query_results.slice(0, 50),
+        },
+      };
+    });
+    localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function SortableResultTable({ rows, totalRowCount }) {
+  const [filterText, setFilterText] = useState('');
+  const [sortConfig, setSortConfig] = useState({ key: null, direction: 'asc' });
+
+  const columns = useMemo(() => (rows && rows.length > 0 ? Object.keys(rows[0]) : []), [rows]);
+
+  const filteredAndSorted = useMemo(() => {
+    if (!rows || rows.length === 0) return [];
+    const q = filterText.trim().toLowerCase();
+    let list = q
+      ? rows.filter((row) =>
+          columns.some((col) => String(row[col] ?? '').toLowerCase().includes(q))
+        )
+      : [...rows];
+
+    if (sortConfig.key) {
+      const { key, direction } = sortConfig;
+      list.sort((a, b) => {
+        const va = a[key];
+        const vb = b[key];
+        if (va === vb) return 0;
+        if (va === null || va === undefined) return 1;
+        if (vb === null || vb === undefined) return -1;
+        const na = Number(va);
+        const nb = Number(vb);
+        const cmp =
+          !Number.isNaN(na) && !Number.isNaN(nb) && va !== '' && vb !== ''
+            ? na - nb
+            : String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: 'base' });
+        return direction === 'asc' ? cmp : -cmp;
+      });
+    }
+    return list;
+  }, [rows, columns, filterText, sortConfig]);
+
+  const toggleSort = (col) => {
+    setSortConfig((prev) =>
+      prev.key === col
+        ? { key: col, direction: prev.direction === 'asc' ? 'desc' : 'asc' }
+        : { key: col, direction: 'asc' }
+    );
+  };
+
+  if (!rows || rows.length === 0) return null;
+
+  const actualTotal = totalRowCount ?? rows.length;
+
+  return (
+    <div className="glass-panel" style={{ overflow: 'hidden' }}>
+      <div className="table-toolbar">
+        <div style={{ position: 'relative', flex: 1, maxWidth: '280px' }}>
+          <Search size={13} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-secondary)' }} />
+          <input
+            type="text"
+            className="table-search-input"
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+            placeholder="Filter results..."
+            aria-label="Filter result rows"
+          />
+        </div>
+        <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+          {filterText
+            ? `${filteredAndSorted.length} match${filteredAndSorted.length === 1 ? '' : 'es'}`
+            : `Showing ${Math.min(filteredAndSorted.length, 50)} of ${actualTotal} row${actualTotal === 1 ? '' : 's'}`}
+        </span>
+      </div>
+
+      <div style={{ overflowX: 'auto', maxHeight: '380px', overflowY: 'auto' }}>
+        <table className="data-table">
+          <thead>
+            <tr>
+              {columns.map((key) => {
+                const isSorted = sortConfig.key === key;
+                return (
+                  <th key={key}>
+                    <button
+                      type="button"
+                      className="sort-header-btn"
+                      onClick={() => toggleSort(key)}
+                      title={`Sort by ${key}`}
+                    >
+                      <span>{key}</span>
+                      <ArrowUpDown
+                        size={12}
+                        style={{ opacity: isSorted ? 1 : 0.35, color: isSorted ? 'var(--accent-primary)' : 'inherit' }}
+                      />
+                    </button>
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody>
+            {filteredAndSorted.slice(0, 50).map((row, i) => (
+              <tr key={i}>
+                {columns.map((col, j) => (
+                  <td key={j}>
+                    {row[col] !== null && row[col] !== undefined ? String(row[col]) : <span className="null-pill">NULL</span>}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+export default function ChatWorkspace({
+  setActiveArtifact,
+  initialQuery,
+  hasDataSources,
+  dataSourcesKey,
+  onConnectSource,
+  enableStreaming = true,
+  insertedToken = null,
+}) {
+  const [messages, setMessages] = useState(() => loadSavedMessages());
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [streamingSteps, setStreamingSteps] = useState([]);
-  const [streamingSql, setStreamingSql] = useState(null);
   const [expandedSqlIdx, setExpandedSqlIdx] = useState({});
+  const [copiedIdx, setCopiedIdx] = useState(null);
+  const [suggestions, setSuggestions] = useState([]);
   const messagesEndRef = useRef(null);
+  const inputRef = useRef(null);
+
+  // Persist messages to localStorage
+  useEffect(() => {
+    saveMessagesSafely(messages);
+  }, [messages]);
+
+  // Fetch schema-aware dynamic starter prompts when sources change
+  useEffect(() => {
+    if (!hasDataSources) {
+      setSuggestions([]);
+      return;
+    }
+    let cancelled = false;
+    axios
+      .get(`${API_BASE_URL}/api/suggestions`)
+      .then((res) => {
+        if (!cancelled) setSuggestions(res.data?.suggestions || []);
+      })
+      .catch(() => {
+        if (!cancelled) setSuggestions([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasDataSources, dataSourcesKey]);
+
+  // Handle click-to-insert table/column tokens from Sidebar schema browser
+  useEffect(() => {
+    if (!insertedToken?.text) return;
+    setInput((prev) => {
+      const sep = prev && !prev.endsWith(' ') ? ' ' : '';
+      return `${prev}${sep}${insertedToken.text} `;
+    });
+    inputRef.current?.focus();
+  }, [insertedToken]);
 
   const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
 
   useEffect(() => {
@@ -24,49 +214,68 @@ export default function ChatWorkspace({ setActiveArtifact, initialQuery, hasData
 
   useEffect(() => {
     if (hasDataSources) {
-      setMessages(prev => prev.map(msg => {
-        if (msg.connectRequired) {
-          return {
-            ...msg,
-            error: null,
-            advice: null,
-            connectRequired: false,
-            content: "Data source is now connected! You can now run your analysis.",
-            type: 'success'
-          };
-        }
-        return msg;
-      }));
+      setMessages((prev) =>
+        prev.map((msg) => {
+          if (msg.connectRequired) {
+            return {
+              ...msg,
+              error: null,
+              advice: null,
+              connectRequired: false,
+              content: 'Data source is now connected! You can now run your analysis.',
+              type: 'success',
+            };
+          }
+          return msg;
+        })
+      );
     }
   }, [hasDataSources]);
 
   const handleSend = async (overrideQuery) => {
-    const queryText = overrideQuery || input;
-    if (!queryText.trim()) return;
+    const queryText = (overrideQuery ?? input).trim();
+    if (!queryText) return;
 
     if (!hasDataSources) {
-      setMessages(prev => [
+      setMessages((prev) => [
         ...prev,
         { role: 'user', content: queryText },
-        { role: 'assistant', type: 'error', error: "No data sources connected", advice: "Please connect a database before running analysis.", connectRequired: true }
+        {
+          role: 'assistant',
+          type: 'error',
+          error: 'No data sources connected',
+          advice: 'Please connect a database before running analysis.',
+          connectRequired: true,
+        },
       ]);
       if (!overrideQuery) setInput('');
       return;
     }
 
     const userMsg = { role: 'user', content: queryText };
-    setMessages(prev => [...prev, userMsg]);
+    setMessages((prev) => [...prev, userMsg]);
     if (!overrideQuery) setInput('');
     setLoading(true);
     setStreamingSteps([]);
-    setStreamingSql(null);
 
     try {
+      if (!enableStreaming) {
+        const res = await axios.post(`${API_BASE_URL}/api/chat`, { query: queryText });
+        setMessages((prev) => [...prev, { role: 'assistant', data: res.data, sourceQuery: queryText }]);
+        setLoading(false);
+        return;
+      }
+
       const response = await fetch(`${API_BASE_URL}/api/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: queryText }),
       });
+
+      if (!response.ok || !response.body) {
+        const errText = await response.text().catch(() => '');
+        throw new Error(errText || `Server responded with status ${response.status}`);
+      }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -85,36 +294,38 @@ export default function ChatWorkspace({ setActiveArtifact, initialQuery, hasData
             try {
               const event = JSON.parse(line.slice(6));
               if (event.type === 'progress') {
-                setStreamingSteps(prev => [...prev, event.step]);
-              } else if (event.type === 'sql') {
-                setStreamingSql(event.generated_sql);
+                setStreamingSteps((prev) => [...prev, event.step]);
               } else if (event.type === 'complete') {
-                setMessages(prev => [...prev, { role: 'assistant', data: event.data }]);
+                setMessages((prev) => [...prev, { role: 'assistant', data: event.data, sourceQuery: queryText }]);
                 setStreamingSteps([]);
-                setStreamingSql(null);
-                // If they have charts/KPIs, show the button.
-                // The user can click 'View Advanced Charts' manually.
               } else if (event.type === 'error') {
-                setMessages(prev => [...prev, { role: 'assistant', error: event.message }]);
+                setMessages((prev) => [...prev, { role: 'assistant', error: event.message, sourceQuery: queryText }]);
                 setStreamingSteps([]);
-                setStreamingSql(null);
               }
-            } catch (parseErr) { /* skip */ }
+            } catch {
+              /* ignore malformed chunk */
+            }
           }
         }
       }
-    } catch (err) {
+    } catch {
       try {
         const res = await axios.post(`${API_BASE_URL}/api/chat`, { query: queryText });
-        setMessages(prev => [...prev, { role: 'assistant', data: res.data }]);
-        // No auto-open for artifact panel here.
-      } catch (fallbackErr) {
-        setMessages(prev => [...prev, { role: 'assistant', error: 'Connection failed. Is the backend running?' }]);
+        setMessages((prev) => [...prev, { role: 'assistant', data: res.data, sourceQuery: queryText }]);
+      } catch {
+        setMessages((prev) => [
+          ...prev,
+          { role: 'assistant', error: 'Connection failed. Is the backend running?', sourceQuery: queryText },
+        ]);
       }
       setStreamingSteps([]);
-      setStreamingSql(null);
     }
     setLoading(false);
+  };
+
+  const handleRetry = (msgIdx) => {
+    const query = messages[msgIdx]?.sourceQuery || messages[msgIdx - 1]?.content;
+    if (query) handleSend(query);
   };
 
   const handleClarificationClick = (question) => {
@@ -122,40 +333,46 @@ export default function ChatWorkspace({ setActiveArtifact, initialQuery, hasData
   };
 
   const toggleSql = (idx) => {
-    setExpandedSqlIdx(prev => ({ ...prev, [idx]: !prev[idx] }));
+    setExpandedSqlIdx((prev) => ({ ...prev, [idx]: !prev[idx] }));
+  };
+
+  const handleCopySql = async (sql, idx) => {
+    try {
+      await navigator.clipboard.writeText(sql);
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx((curr) => (curr === idx ? null : curr)), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
   };
 
   const handleForecast = async (msgIdx) => {
     const msg = messages[msgIdx];
     if (!msg?.data?.generated_sql) return;
 
-    setMessages(prev => prev.map((m, i) =>
-      i === msgIdx ? { ...m, forecastLoading: true } : m
-    ));
+    setMessages((prev) => prev.map((m, i) => (i === msgIdx ? { ...m, forecastLoading: true, forecastError: null } : m)));
 
     try {
       const res = await axios.post(`${API_BASE_URL}/api/forecast`, {
         sql_query: msg.data.generated_sql,
-        query: messages[msgIdx - 1]?.content || '',
+        query: msg.sourceQuery || messages[msgIdx - 1]?.content || '',
       });
 
-      setMessages(prev => prev.map((m, i) =>
-        i === msgIdx ? {
-          ...m,
-          forecastLoading: false,
-          data: { ...m.data, forecast: res.data }
-        } : m
-      ));
+      setMessages((prev) =>
+        prev.map((m, i) =>
+          i === msgIdx ? { ...m, forecastLoading: false, data: { ...m.data, forecast: res.data } } : m
+        )
+      );
 
-      // Auto-open artifact panel for forecast
-      setActiveArtifact(prev => ({
-        ...prev,
-        forecast: res.data
-      }));
+      setActiveArtifact({ ...msg.data, forecast: res.data });
     } catch (err) {
-      setMessages(prev => prev.map((m, i) =>
-        i === msgIdx ? { ...m, forecastLoading: false, forecastError: err.response?.data?.detail || 'Forecast failed' } : m
-      ));
+      setMessages((prev) =>
+        prev.map((m, i) =>
+          i === msgIdx
+            ? { ...m, forecastLoading: false, forecastError: err.response?.data?.detail || 'Forecast failed' }
+            : m
+        )
+      );
     }
   };
 
@@ -163,109 +380,80 @@ export default function ChatWorkspace({ setActiveArtifact, initialQuery, hasData
     const msg = messages[msgIdx];
     if (!msg?.data?.generated_sql) return;
 
-    setMessages(prev => prev.map((m, i) =>
-      i === msgIdx ? { ...m, explainLoading: true } : m
-    ));
+    setMessages((prev) => prev.map((m, i) => (i === msgIdx ? { ...m, explainLoading: true, explainError: null } : m)));
 
     try {
       const res = await axios.post(`${API_BASE_URL}/api/explain`, {
         sql_query: msg.data.generated_sql,
-        query: messages[msgIdx - 1]?.content || '',
+        query: msg.sourceQuery || messages[msgIdx - 1]?.content || '',
       });
 
-      setMessages(prev => prev.map((m, i) =>
-        i === msgIdx ? {
-          ...m,
-          explainLoading: false,
-          data: {
-            ...m.data,
-            insights: [...(m.data.insights || []), res.data]
-          }
-        } : m
-      ));
+      setMessages((prev) =>
+        prev.map((m, i) =>
+          i === msgIdx
+            ? { ...m, explainLoading: false, data: { ...m.data, insights: [...(m.data.insights || []), res.data] } }
+            : m
+        )
+      );
     } catch (err) {
-      setMessages(prev => prev.map((m, i) =>
-        i === msgIdx ? { ...m, explainLoading: false, explainError: err.response?.data?.detail || 'Analysis failed' } : m
-      ));
+      setMessages((prev) =>
+        prev.map((m, i) =>
+          i === msgIdx
+            ? { ...m, explainLoading: false, explainError: err.response?.data?.detail || 'Analysis failed' }
+            : m
+        )
+      );
     }
   };
 
-
-
-  const generateKpiCards = (results, sqlQuery) => {
-    if (!results || results.length === 0) return null;
-
-    // Heuristic: Only show KPI cards if the SQL was analytical (Aggregation or Grouping) or returned exactly 1 row.
-    // Summing up rows from a raw data dump (e.g. SELECT * LIMIT 5) produces meaningless metrics.
-    const sql = (sqlQuery || '').toLowerCase();
-    const isAnalytical = results.length === 1 ||
-      sql.includes('group by') ||
-      sql.includes('sum(') ||
-      sql.includes('avg(') ||
-      sql.includes('count(');
-
-    if (!isAnalytical) return null;
-
-    const totals = {};
-    const numericKeys = [];
-
-    // Identify numeric columns (excluding IDs, numbers, years, etc.)
-    for (const key of Object.keys(results[0])) {
-      const k = key.toLowerCase();
-      if (typeof results[0][key] === 'number' &&
-        !k.includes('id') && !k.endsWith('no') && !k.endsWith('num') &&
-        !k.includes('code') && k !== 'year' && k !== 'month') {
-        numericKeys.push(key);
-        totals[key] = 0;
+  const renderInlineMarkdown = (text, keyPrefix) => {
+    const parts = String(text).split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+    return parts.map((part, i) => {
+      if (part.startsWith('**') && part.endsWith('**')) {
+        return <strong key={`${keyPrefix}-b-${i}`}>{part.slice(2, -2)}</strong>;
       }
-    }
-
-    // Sum the values across the entire result set
-    for (const row of results) {
-      for (const key of numericKeys) {
-        if (typeof row[key] === 'number') {
-          totals[key] += row[key];
-        }
+      if (part.startsWith('`') && part.endsWith('`')) {
+        return (
+          <code
+            key={`${keyPrefix}-c-${i}`}
+            style={{ background: 'rgba(148,163,184,0.16)', padding: '2px 6px', borderRadius: '4px', fontSize: '0.88em', fontFamily: 'monospace' }}
+          >
+            {part.slice(1, -1)}
+          </code>
+        );
       }
-    }
+      return <React.Fragment key={`${keyPrefix}-t-${i}`}>{part}</React.Fragment>;
+    });
+  };
 
-    const kpis = [];
-    for (const key of numericKeys) {
-      let value = totals[key];
-      let formattedVal = value;
-      if (value > 1000000) formattedVal = `$${(value / 1000000).toFixed(1)}M`;
-      else if (value > 1000) formattedVal = `${(value / 1000).toFixed(1)}k`;
-      else if (value % 1 !== 0) formattedVal = value.toFixed(2);
-
-      // Auto-prefix revenue/sales with $
-      if (key.toLowerCase().includes('revenue') || key.toLowerCase().includes('sales') || key.toLowerCase().includes('price')) {
-        if (!String(formattedVal).startsWith('$')) formattedVal = `$${formattedVal}`;
+  const renderFormattedText = (text) => {
+    if (!text) return null;
+    const blocks = String(text).split(/(```[\s\S]*?```)/g);
+    return blocks.map((block, idx) => {
+      if (block.startsWith('```') && block.endsWith('```')) {
+        const code = block.replace(/^```[a-zA-Z]*\n?/, '').replace(/```$/, '').trim();
+        return (
+          <pre key={`code-${idx}`} className="code-block" style={{ marginTop: '12px', whiteSpace: 'pre-wrap' }}>
+            {code}
+          </pre>
+        );
       }
-
-      kpis.push({ label: key.replace(/_/g, ' ').toUpperCase(), value: formattedVal });
-      if (kpis.length >= 3) break;
-    }
-
-    if (kpis.length === 0) return null;
-
-    return (
-      <div className="kpi-grid">
-        {kpis.map((kpi, i) => (
-          <div key={i} className="kpi-card">
-            <div className="kpi-label">{kpi.label}</div>
-            <div className="kpi-value">{kpi.value}</div>
-          </div>
-        ))}
-      </div>
-    );
+      return (
+        <div key={`txt-${idx}`} style={{ whiteSpace: 'pre-wrap' }}>
+          {renderInlineMarkdown(block, `blk-${idx}`)}
+        </div>
+      );
+    });
   };
 
   const renderContributions = (contributions) => {
     if (!contributions || contributions.length === 0) return null;
     return (
-      <div className="explainability-panel">
-        <div className="panel-header" style={{ color: 'var(--text-primary)' }}>Forecast Drivers (SHAP)</div>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '12px' }}>
+      <div className="explainability-panel" style={{ marginTop: '12px' }}>
+        <div className="panel-header" style={{ color: 'var(--text-primary)', fontSize: '0.9rem', marginBottom: '8px' }}>
+          Key Drivers (SHAP)
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
           {contributions.map((c, i) => (
             <div key={i} className="contribution-row">
               <span className={`contribution-sign ${c.direction}`}>
@@ -287,6 +475,14 @@ export default function ChatWorkspace({ setActiveArtifact, initialQuery, hasData
       </div>
     );
   };
+
+  const getSuggestionIcon = (kind) => {
+    if (kind === 'trend') return <TrendingUp size={20} color="var(--accent-primary)" style={{ marginBottom: '12px' }} />;
+    if (kind === 'group') return <BarChart3 size={20} color="var(--accent-secondary)" style={{ marginBottom: '12px' }} />;
+    if (kind === 'rank') return <Sparkles size={20} color="var(--warning)" style={{ marginBottom: '12px' }} />;
+    return <Table2 size={20} color="var(--success)" style={{ marginBottom: '12px' }} />;
+  };
+
   useEffect(() => {
     if (initialQuery) {
       handleSend(initialQuery);
@@ -296,176 +492,211 @@ export default function ChatWorkspace({ setActiveArtifact, initialQuery, hasData
 
   return (
     <div className="chat-container">
-      <div className="messages-area" style={{ padding: '32px 0', width: '100%', maxWidth: '1100px', margin: '0 auto' }}>
+      <div className="messages-area" style={{ padding: '32px 24px', width: '100%', maxWidth: '1100px', margin: '0 auto' }}>
         {messages.length === 0 && !loading && (
           <motion.div
-            initial={{ opacity: 0, y: 20 }}
+            initial={{ opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.6, ease: "easeOut" }}
-            style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: '60vh', padding: '40px 20px' }}
+            transition={{ duration: 0.45, ease: 'easeOut' }}
+            style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: '60vh', padding: '32px 16px' }}
           >
-            <div style={{ width: '64px', height: '64px', borderRadius: '16px', background: 'linear-gradient(135deg, rgba(79, 140, 255, 0.2), rgba(139, 92, 246, 0.2))', border: '1px solid rgba(255,255,255,0.1)', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '24px', boxShadow: '0 0 32px rgba(79, 140, 255, 0.15)' }}>
+            <div style={{ width: '64px', height: '64px', borderRadius: '16px', background: 'linear-gradient(135deg, rgba(79, 140, 255, 0.2), rgba(139, 92, 246, 0.2))', border: '1px solid var(--border-highlight)', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '20px' }}>
               <Brain size={32} color="var(--accent-primary)" />
             </div>
-            <h2 className="display-font" style={{ color: 'var(--text-primary)', marginBottom: '12px', textAlign: 'center', fontSize: '2.5rem', fontWeight: 600, letterSpacing: '-0.03em' }}>Decision Intelligence Platform</h2>
-            <p style={{ textAlign: 'center', color: 'var(--text-secondary)', marginBottom: '48px', fontSize: '1.1rem', maxWidth: '600px', lineHeight: '1.6' }}>
-              Connect your data infrastructure to run complex analytical queries, generate forecasts, and build interactive dashboards in seconds.
+            <h2 className="display-font" style={{ color: 'var(--text-primary)', marginBottom: '10px', textAlign: 'center', fontSize: '2.2rem', fontWeight: 600, letterSpacing: '-0.03em' }}>
+              Decision Intelligence Platform
+            </h2>
+            <p style={{ textAlign: 'center', color: 'var(--text-secondary)', marginBottom: '36px', fontSize: '1.05rem', maxWidth: '580px', lineHeight: '1.6' }}>
+              {hasDataSources
+                ? 'Ask questions in plain English against your connected schema, or click a table in the sidebar to insert it.'
+                : 'Connect a SQL database to explore your schema, run natural-language queries, and generate charts.'}
             </p>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '16px', width: '100%', maxWidth: '800px' }}>
-              <motion.div whileHover={{ y: -4, boxShadow: '0 12px 24px rgba(0,0,0,0.3)' }} onClick={() => handleSend("Forecast next month's revenue")} style={{ padding: '20px', borderRadius: '12px', background: 'var(--bg-panel)', border: '1px solid var(--border-color)', cursor: 'pointer', transition: 'all 0.2s' }}>
-                <TrendingUp size={20} color="var(--accent-primary)" style={{ marginBottom: '12px' }} />
-                <div style={{ fontWeight: 500, marginBottom: '4px', color: 'var(--text-primary)' }}>Revenue Forecast</div>
-                <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Project Q4 numbers using historical patterns</div>
-              </motion.div>
-              <motion.div whileHover={{ y: -4, boxShadow: '0 12px 24px rgba(0,0,0,0.3)' }} onClick={() => handleSend("Show sales by region as a bar chart")} style={{ padding: '20px', borderRadius: '12px', background: 'var(--bg-panel)', border: '1px solid var(--border-color)', cursor: 'pointer', transition: 'all 0.2s' }}>
-                <Globe size={20} color="var(--accent-secondary)" style={{ marginBottom: '12px' }} />
-                <div style={{ fontWeight: 500, marginBottom: '4px', color: 'var(--text-primary)' }}>Regional Sales</div>
-                <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Visualize geographic performance</div>
-              </motion.div>
-              <motion.div whileHover={{ y: -4, boxShadow: '0 12px 24px rgba(0,0,0,0.3)' }} onClick={() => handleSend("Identify root causes for user churn")} style={{ padding: '20px', borderRadius: '12px', background: 'var(--bg-panel)', border: '1px solid var(--border-color)', cursor: 'pointer', transition: 'all 0.2s' }}>
-                <Users size={20} color="var(--warning)" style={{ marginBottom: '12px' }} />
-                <div style={{ fontWeight: 500, marginBottom: '4px', color: 'var(--text-primary)' }}>Churn Analysis</div>
-                <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Find key drivers of customer attrition</div>
-              </motion.div>
-            </div>
+            {!hasDataSources ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={onConnectSource}
+                style={{ padding: '12px 24px', fontSize: '0.98rem' }}
+              >
+                <Database size={18} /> Connect Data Source
+              </button>
+            ) : suggestions.length > 0 ? (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', width: '100%', maxWidth: '820px' }}>
+                {suggestions.map((s, i) => (
+                  <motion.button
+                    key={i}
+                    type="button"
+                    whileHover={{ y: -3, boxShadow: '0 12px 24px rgba(0,0,0,0.22)' }}
+                    onClick={() => handleSend(s.query)}
+                    className="suggestion-card"
+                  >
+                    {getSuggestionIcon(s.kind)}
+                    <div style={{ fontWeight: 600, marginBottom: '4px', color: 'var(--text-primary)', fontSize: '0.95rem' }}>{s.title}</div>
+                    <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>{s.subtitle}</div>
+                  </motion.button>
+                ))}
+              </div>
+            ) : (
+              <div style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
+                Type your first question below to query your connected database.
+              </div>
+            )}
           </motion.div>
         )}
 
-        {messages.map((msg, idx) => (
-          <div key={idx} className={`message ${msg.role}`}>
-            <div className={`avatar ${msg.role}`}>
-              {msg.role === 'user' ? 'U' : 'AI'}
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: msg.role === 'user' ? 'flex-end' : 'flex-start', width: msg.role === 'assistant' ? '100%' : 'auto', maxWidth: msg.role === 'user' ? '85%' : '100%' }}>
-              <div className="message-bubble">
-                {msg.content && <div style={{ whiteSpace: 'pre-wrap', fontSize: '1.05rem' }}>{msg.content}</div>}
-                {msg.error && <div style={{ color: 'var(--danger)', fontWeight: 500 }}>{msg.error}</div>}
-                {msg.advice && <div style={{ color: 'var(--text-secondary)', marginTop: '8px' }}>{msg.advice}</div>}
-                {msg.connectRequired && onConnectSource && (
-                  <button
-                    className="btn btn-primary"
-                    onClick={onConnectSource}
-                    style={{ marginTop: '16px', display: 'flex', alignItems: 'center', gap: '8px' }}
-                  >
-                    <Database size={16} /> Connect Data Source
-                  </button>
-                )}
+        {messages.map((msg, idx) => {
+          const isErrorCard = Boolean(msg.data?.is_error);
+          const errorType = msg.data?.error_type;
+          const errorTitle =
+            errorType === 'security'
+              ? 'Security Alert'
+              : errorType === 'fatal_llm'
+              ? 'LLM Configuration Error'
+              : 'Query Error';
 
-                {msg.data && (
-                  <div style={{ marginTop: '16px' }}>
+          return (
+            <div key={idx} className={`message ${msg.role}`}>
+              <div className={`avatar ${msg.role}`}>
+                {msg.role === 'user' ? 'U' : 'AI'}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: msg.role === 'user' ? 'flex-end' : 'flex-start', width: msg.role === 'assistant' ? '100%' : 'auto', maxWidth: msg.role === 'user' ? '85%' : '100%' }}>
+                <div className="message-bubble">
+                  {msg.content && <div style={{ whiteSpace: 'pre-wrap', fontSize: '1.02rem' }}>{msg.content}</div>}
 
-                    {/* Executive Summary Card (Top) */}
-                    {msg.data.answer && !msg.data.clarification_questions && (
-                      <div className="executive-summary">
-                        <div className="summary-title">Executive Summary</div>
-                        <div className="summary-text">{msg.data.answer}</div>
+                  {msg.error && (
+                    <div className="error-card" role="alert">
+                      <div className="error-card-header">
+                        <AlertTriangle size={16} />
+                        <span>{msg.connectRequired ? 'Connection Required' : 'Request Failed'}</span>
                       </div>
-                    )}
-
-                    {/* Clarification Flow (Ambiguity #3) */}
-                    {msg.data.clarification_questions && msg.data.clarification_questions.length > 0 && (
-                      <div className="clarification-section">
-                        <div style={{ whiteSpace: 'pre-wrap', marginBottom: '16px', fontSize: '1.05rem' }}>{msg.data.answer}</div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
-                          <HelpCircle size={18} style={{ color: 'var(--accent-primary)' }} />
-                          <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Suggested clarifications:</span>
-                        </div>
-                        <div className="clarification-chips">
-                          {msg.data.clarification_questions.map((q, i) => (
-                            <button
-                              key={i}
-                              className="clarification-chip"
-                              onClick={() => handleClarificationClick(q)}
-                            >
-                              {q}
-                            </button>
-                          ))}
-                        </div>
+                      <div className="error-card-body">{msg.error}</div>
+                      {msg.advice && <div style={{ color: 'var(--text-secondary)', marginTop: '6px', fontSize: '0.88rem' }}>{msg.advice}</div>}
+                      <div style={{ marginTop: '12px', display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        {msg.connectRequired && onConnectSource && (
+                          <button type="button" className="btn btn-primary" onClick={onConnectSource} style={{ fontSize: '0.85rem', padding: '8px 14px' }}>
+                            <Database size={15} /> Connect Data Source
+                          </button>
+                        )}
+                        {!msg.connectRequired && msg.sourceQuery && (
+                          <button type="button" className="btn btn-secondary" onClick={() => handleRetry(idx)} style={{ fontSize: '0.85rem', padding: '8px 14px' }}>
+                            <RotateCcw size={14} /> Retry Query
+                          </button>
+                        )}
                       </div>
-                    )}
+                    </div>
+                  )}
 
-                    {!msg.data.clarification_questions && (
-                      <>
-                        <div className="response-grid">
-                          {/* Left Column: Data Table & Content */}
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 }}>
-                            {/* Inline Data Table */}
-                            {msg.data.query_results && msg.data.query_results.length > 0 && (
-                              <div className="glass-panel" style={{ overflowX: 'auto', maxHeight: '400px', overflowY: 'auto' }}>
-                                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
-                                  <thead>
-                                    <tr style={{ borderBottom: '1px solid var(--border-color)', color: 'var(--text-secondary)', textAlign: 'left' }}>
-                                      {Object.keys(msg.data.query_results[0]).map(key => (
-                                        <th key={key} style={{ padding: '12px 16px', position: 'sticky', top: 0, backgroundColor: 'rgba(30, 41, 59, 0.95)', backdropFilter: 'blur(4px)', zIndex: 10 }}>{key.toUpperCase()}</th>
-                                      ))}
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {msg.data.query_results.slice(0, 50).map((row, i) => (
-                                      <tr key={i} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)', transition: 'background-color 0.2s' }}>
-                                        {Object.values(row).map((val, j) => (
-                                          <td key={j} style={{ padding: '12px 16px', color: 'var(--text-primary)' }}>{val !== null ? val.toString() : 'NULL'}</td>
-                                        ))}
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                                {msg.data.query_results.length > 50 && (
-                                  <div style={{ textAlign: 'center', padding: '12px', fontSize: '0.8rem', color: 'var(--text-secondary)', borderTop: '1px solid var(--border-color)' }}>
-                                    Showing top 50 of {msg.data.query_results.length} rows
-                                  </div>
-                                )}
-                              </div>
-                            )}
-
-                            {/* Artifact Link (Only for Visualizations) */}
-                            {(msg.data.dashboard || msg.data.forecast) && (
+                  {msg.data && (
+                    <div>
+                      {/* Distinct Error Card vs Executive Summary Card */}
+                      {msg.data.answer && !msg.data.clarification_questions && (
+                        isErrorCard ? (
+                          <div className={`error-card ${errorType === 'security' ? 'error-card-security' : ''}`} role="alert">
+                            <div className="error-card-header">
+                              {errorType === 'security' ? <ShieldAlert size={17} /> : <AlertTriangle size={17} />}
+                              <span>{errorTitle}</span>
+                            </div>
+                            <div className="error-card-body">{renderFormattedText(msg.data.answer)}</div>
+                            {msg.sourceQuery && errorType !== 'security' && (
                               <button
+                                type="button"
                                 className="btn btn-secondary"
-                                style={{ padding: '16px', display: 'flex', alignItems: 'center', gap: '8px', justifyContent: 'center', width: '100%', fontSize: '1rem', borderStyle: 'dashed' }}
-                                onClick={() => setActiveArtifact(msg.data)}
+                                onClick={() => handleRetry(idx)}
+                                style={{ marginTop: '14px', fontSize: '0.84rem', padding: '7px 14px' }}
                               >
-                                <BarChart3 size={18} /> View Advanced Charts
+                                <RotateCcw size={14} /> Retry
                               </button>
                             )}
-                            {/* On-Demand Action Buttons */}
+                          </div>
+                        ) : (
+                          <div className="executive-summary">
+                            <div className="summary-title">Executive Summary</div>
+                            <div className="summary-text">{renderFormattedText(msg.data.answer)}</div>
+                          </div>
+                        )
+                      )}
+
+                      {/* Clarification Flow */}
+                      {msg.data.clarification_questions && msg.data.clarification_questions.length > 0 && (
+                        <div className="clarification-section">
+                          <div style={{ whiteSpace: 'pre-wrap', marginBottom: '14px', fontSize: '1.02rem' }}>{msg.data.answer}</div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+                            <HelpCircle size={17} style={{ color: 'var(--accent-primary)' }} />
+                            <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>Suggested clarifications:</span>
+                          </div>
+                          <div className="clarification-chips">
+                            {msg.data.clarification_questions.map((q, i) => (
+                              <button
+                                key={i}
+                                type="button"
+                                className="clarification-chip"
+                                onClick={() => handleClarificationClick(q)}
+                              >
+                                {q}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {!msg.data.clarification_questions && !isErrorCard && (
+                        <div className="response-grid">
+                          {/* Left Column: Data Table & Actions */}
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 }}>
+                            {msg.data.query_results && msg.data.query_results.length > 0 && (
+                              <SortableResultTable rows={msg.data.query_results} totalRowCount={msg.data.row_count} />
+                            )}
+
+                            {(msg.data.dashboard || msg.data.forecast) && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary"
+                                style={{ padding: '14px', justifyContent: 'center', width: '100%', fontSize: '0.94rem', borderStyle: 'dashed' }}
+                                onClick={() => setActiveArtifact(msg.data)}
+                              >
+                                <BarChart3 size={17} /> View Charts &amp; Export
+                              </button>
+                            )}
+
                             {(msg.data.has_forecast_potential || msg.data.has_explainability_potential) && (
-                              <div className="on-demand-actions" style={{ marginTop: '0' }}>
+                              <div className="on-demand-actions" style={{ marginTop: 0 }}>
                                 {msg.data.has_forecast_potential && !msg.data.forecast && (
                                   <button
+                                    type="button"
                                     className="btn-on-demand forecast"
                                     onClick={() => handleForecast(idx)}
                                     disabled={msg.forecastLoading}
                                   >
                                     {msg.forecastLoading ? (
-                                      <><Loader2 size={16} className="spinner" /> Running Forecast...</>
+                                      <><Loader2 size={15} className="spinner" /> Running Forecast...</>
                                     ) : (
-                                      <><TrendingUp size={16} /> Generate Forecast</>
+                                      <><TrendingUp size={15} /> Generate Forecast</>
                                     )}
                                   </button>
                                 )}
                                 {msg.forecastError && (
-                                  <div style={{ color: 'var(--danger)', fontSize: '0.85rem', marginTop: '4px' }}>
+                                  <div style={{ color: 'var(--danger)', fontSize: '0.84rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
                                     <AlertTriangle size={14} /> {msg.forecastError}
                                   </div>
                                 )}
 
-                                {msg.data.has_explainability_potential && (!msg.data.insights || !msg.data.insights.some(i => i.title && i.title.includes('SHAP'))) && (
+                                {msg.data.has_explainability_potential && (!msg.data.insights || !msg.data.insights.some((i) => i.title && i.title.includes('SHAP'))) && (
                                   <button
+                                    type="button"
                                     className="btn-on-demand explain"
                                     onClick={() => handleExplain(idx)}
                                     disabled={msg.explainLoading}
                                   >
                                     {msg.explainLoading ? (
-                                      <><Loader2 size={16} className="spinner" /> Running SHAP Analysis...</>
+                                      <><Loader2 size={15} className="spinner" /> Running SHAP...</>
                                     ) : (
-                                      <><Brain size={16} /> Analyze Drivers (SHAP)</>
+                                      <><Brain size={15} /> Analyze Drivers (SHAP)</>
                                     )}
                                   </button>
                                 )}
                                 {msg.explainError && (
-                                  <div style={{ color: 'var(--danger)', fontSize: '0.85rem', marginTop: '4px' }}>
+                                  <div style={{ color: 'var(--danger)', fontSize: '0.84rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
                                     <AlertTriangle size={14} /> {msg.explainError}
                                   </div>
                                 )}
@@ -473,57 +704,89 @@ export default function ChatWorkspace({ setActiveArtifact, initialQuery, hasData
                             )}
                           </div>
 
-                          {/* Right Column: Context, Transparency & Insights */}
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                            {/* Business Context Panel */}
+                          {/* Right Column: Context, SQL Transparency & Insights */}
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', minWidth: 0 }}>
                             {msg.data.business_context && msg.data.business_context.length > 0 && (
                               <div className="glass-panel" style={{ padding: '16px' }}>
                                 <div className="panel-header">Business Context</div>
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                                   {msg.data.business_context.map((ctx, i) => (
                                     <div key={i} className="context-item">
-                                      <div style={{ fontWeight: 600, color: 'var(--accent-primary)', fontSize: '0.9rem' }}>{ctx.term}</div>
-                                      <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>{ctx.definition}</div>
+                                      <div style={{ fontWeight: 600, color: 'var(--accent-primary)', fontSize: '0.88rem' }}>{ctx.term}</div>
+                                      <div style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>{ctx.definition}</div>
                                     </div>
                                   ))}
                                 </div>
                               </div>
                             )}
 
-                            {/* SQL Transparency Panel */}
                             {msg.data.generated_sql && (
                               <div className="glass-panel" style={{ padding: '16px' }}>
-                                <div
+                                <button
+                                  type="button"
                                   className="panel-header"
-                                  style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 0 }}
+                                  aria-expanded={Boolean(expandedSqlIdx[idx])}
+                                  style={{ width: '100%', background: 'none', border: 'none', cursor: 'pointer', justifyContent: 'space-between', marginBottom: 0, padding: 0 }}
                                   onClick={() => toggleSql(idx)}
                                 >
-                                  <span>SQL Transparency</span>
-                                  {expandedSqlIdx[idx] ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
-                                </div>
+                                  <span style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                    <span>SQL Transparency</span>
+                                    {typeof msg.data.execution_time_ms === 'number' && (
+                                      <span className="meta-pill">
+                                        <Clock size={11} /> {msg.data.execution_time_ms} ms
+                                      </span>
+                                    )}
+                                    {typeof msg.data.row_count === 'number' && (
+                                      <span className="meta-pill">
+                                        {msg.data.row_count} row{msg.data.row_count === 1 ? '' : 's'}
+                                      </span>
+                                    )}
+                                  </span>
+                                  {expandedSqlIdx[idx] ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
+                                </button>
+
                                 {expandedSqlIdx[idx] && (
-                                  <div style={{ marginTop: '16px' }}>
-                                    <div className="code-block">{msg.data.generated_sql}</div>
-                                    <div style={{ marginTop: '12px', color: 'var(--success)', fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                      <CheckCircle size={14} /> Safe Query • Read-Only Access
+                                  <div style={{ marginTop: '14px' }}>
+                                    <div style={{ position: 'relative' }}>
+                                      <button
+                                        type="button"
+                                        className="copy-sql-btn"
+                                        onClick={() => handleCopySql(msg.data.generated_sql, idx)}
+                                        aria-label="Copy SQL query"
+                                        title="Copy SQL"
+                                      >
+                                        {copiedIdx === idx ? <><Check size={13} /> Copied</> : <><Copy size={13} /> Copy</>}
+                                      </button>
+                                      <pre className="code-block" style={{ paddingRight: '78px', whiteSpace: 'pre-wrap' }}>
+                                        {msg.data.generated_sql}
+                                      </pre>
+                                    </div>
+
+                                    {msg.data.sql_warnings && msg.data.sql_warnings.length > 0 && (
+                                      <div style={{ marginTop: '10px', fontSize: '0.8rem', color: 'var(--warning)', display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
+                                        <AlertTriangle size={13} style={{ marginTop: '2px', flexShrink: 0 }} />
+                                        <span>{msg.data.sql_warnings.join(' ')}</span>
+                                      </div>
+                                    )}
+
+                                    <div style={{ marginTop: '10px', color: 'var(--success)', fontSize: '0.82rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                      <CheckCircle size={13} /> Safe Query • Read-Only Access
                                     </div>
                                   </div>
                                 )}
                               </div>
                             )}
 
-                            {/* AI Generated Insights (Key Findings) */}
                             {msg.data.insights && msg.data.insights.length > 0 && (
-                              <div className="glass-panel" style={{ padding: '20px' }}>
-                                <div className="panel-header" style={{ marginBottom: '16px', fontSize: '1.1rem' }}>Key Findings</div>
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                              <div className="glass-panel" style={{ padding: '18px' }}>
+                                <div className="panel-header" style={{ marginBottom: '14px', fontSize: '1.02rem' }}>Key Findings</div>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
                                   {msg.data.insights.map((ins, i) => (
                                     <div key={i} className="insight-item">
                                       <div className="insight-number">{i + 1}</div>
                                       <div style={{ flex: 1 }}>
-                                        <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: '4px' }}>{ins.title}</div>
-                                        <div style={{ fontSize: '0.95rem', color: 'var(--text-secondary)' }}>{ins.description}</div>
-                                        {/* Render SHAP contributions if present */}
+                                        <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: '4px', fontSize: '0.94rem' }}>{ins.title}</div>
+                                        <div style={{ fontSize: '0.88rem', color: 'var(--text-secondary)' }}>{ins.description}</div>
                                         {ins.contributions && renderContributions(ins.contributions)}
                                       </div>
                                     </div>
@@ -533,83 +796,68 @@ export default function ChatWorkspace({ setActiveArtifact, initialQuery, hasData
                             )}
                           </div>
                         </div>
-
-                      </>
-                    )}
-                  </div>
-                )}
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
 
-        {/* Live Streaming Progress Indicator (Framer Motion Animated Timeline) */}
+        {/* Live Progress Indicator */}
         {loading && (
           <div className="message assistant">
-            <div className="avatar assistant" style={{ background: 'var(--bg-panel)', border: '1px solid var(--border-color)', color: 'var(--accent-primary)' }}>
+            <div className="avatar assistant" style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border-color)', color: 'var(--accent-primary)' }}>
               <Brain size={18} />
             </div>
             <motion.div
               className="message-bubble glass-panel"
-              style={{ width: '100%', padding: '24px' }}
+              style={{ width: '100%', padding: '22px' }}
               initial={{ opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '20px', borderBottom: '1px solid var(--border-color)', paddingBottom: '16px' }}>
-                <motion.div
-                  animate={{ rotate: 360 }}
-                  transition={{ repeat: Infinity, duration: 2, ease: "linear" }}
-                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-                >
-                  <Loader2 size={20} color="var(--accent-primary)" />
-                </motion.div>
-                <span style={{ fontSize: '1.05rem', color: 'var(--text-primary)', fontWeight: 600 }}>Executing Agentic Workflow</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px', borderBottom: '1px solid var(--border-color)', paddingBottom: '14px' }}>
+                <Loader2 size={18} color="var(--accent-primary)" className="spinner" />
+                <span style={{ fontSize: '1rem', color: 'var(--text-primary)', fontWeight: 600 }}>
+                  {enableStreaming ? 'Executing Agentic Workflow' : 'Analyzing your question...'}
+                </span>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', position: 'relative' }}>
-                {/* Timeline vertical line */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', position: 'relative' }}>
                 {streamingSteps.length > 0 && (
-                  <div style={{ position: 'absolute', left: '11px', top: '24px', bottom: '16px', width: '2px', background: 'var(--border-color)', zIndex: 0 }} />
+                  <div style={{ position: 'absolute', left: '11px', top: '20px', bottom: '12px', width: '2px', background: 'var(--border-color)', zIndex: 0 }} />
                 )}
 
                 <AnimatePresence>
                   {streamingSteps.map((step, i) => {
-                    const cleanStep = step.startsWith("✓ ") ? step.substring(2) : step;
+                    const cleanStep = step.startsWith('✓ ') ? step.substring(2) : step;
                     const isLast = i === streamingSteps.length - 1;
-
                     return (
                       <motion.div
                         key={i}
-                        initial={{ opacity: 0, x: -10 }}
+                        initial={{ opacity: 0, x: -8 }}
                         animate={{ opacity: 1, x: 0 }}
-                        transition={{ duration: 0.3 }}
-                        style={{ display: 'flex', alignItems: 'flex-start', gap: '16px', position: 'relative', zIndex: 1 }}
+                        transition={{ duration: 0.25 }}
+                        style={{ display: 'flex', alignItems: 'flex-start', gap: '14px', position: 'relative', zIndex: 1 }}
                       >
-                        <div style={{ width: '24px', height: '24px', borderRadius: '50%', background: isLast ? 'var(--bg-panel)' : 'var(--success)', border: isLast ? '2px solid var(--accent-primary)' : 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, marginTop: '2px' }}>
+                        <div style={{ width: '24px', height: '24px', borderRadius: '50%', background: isLast ? 'var(--bg-elevated)' : 'var(--success)', border: isLast ? '2px solid var(--accent-primary)' : 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
                           {isLast ? (
-                            <motion.div animate={{ scale: [1, 1.2, 1] }} transition={{ repeat: Infinity, duration: 1.5 }}>
-                              <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: 'var(--accent-primary)' }} />
-                            </motion.div>
+                            <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: 'var(--accent-primary)' }} />
                           ) : (
-                            <CheckCircle size={14} color="#000" />
+                            <CheckCircle size={13} color="#000" />
                           )}
                         </div>
-                        <div style={{ display: 'flex', flexDirection: 'column', paddingTop: '2px' }}>
-                          <span style={{ color: isLast ? 'var(--text-primary)' : 'var(--text-secondary)', fontSize: '0.95rem', fontWeight: isLast ? 500 : 400 }}>{cleanStep}</span>
-                        </div>
+                        <span style={{ color: isLast ? 'var(--text-primary)' : 'var(--text-secondary)', fontSize: '0.92rem', paddingTop: '2px' }}>{cleanStep}</span>
                       </motion.div>
                     );
                   })}
                 </AnimatePresence>
 
                 {streamingSteps.length === 0 && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-                    <div style={{ width: '24px', height: '24px', borderRadius: '50%', background: 'var(--bg-panel)', border: '2px solid var(--accent-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
-                      <motion.div animate={{ scale: [1, 1.2, 1] }} transition={{ repeat: Infinity, duration: 1.5 }}>
-                        <div style={{ width: '8px', height: '8px', borderRadius: '50%', background: 'var(--accent-primary)' }} />
-                      </motion.div>
-                    </div>
-                    <span style={{ color: 'var(--text-primary)', fontSize: '0.95rem', fontWeight: 500 }}>Initializing AI Engine...</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                    <div className="live-indicator" />
+                    <span style={{ color: 'var(--text-secondary)', fontSize: '0.92rem' }}>Initializing AI Engine...</span>
                   </div>
                 )}
               </div>
@@ -619,22 +867,46 @@ export default function ChatWorkspace({ setActiveArtifact, initialQuery, hasData
         <div ref={messagesEndRef} />
       </div>
 
-      <div style={{ padding: '24px 32px', background: 'var(--bg-dark)', width: '100%', display: 'flex', justifyContent: 'center', borderTop: '1px solid var(--border-color)' }}>
+      {/* Command Input Bar */}
+      <div style={{ padding: '18px 24px', background: 'var(--bg-dark)', width: '100%', display: 'flex', justifyContent: 'center', borderTop: '1px solid var(--border-color)' }}>
         <div style={{ position: 'relative', width: '100%', maxWidth: '1100px' }}>
           <input
+            ref={inputRef}
             className="chat-input"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && handleSend()}
-            placeholder="Ask a business question... (e.g. Compare regional performance)"
-            style={{ width: '100%', padding: '16px 20px', paddingRight: '56px', borderRadius: '12px', background: 'var(--bg-panel)', border: '1px solid var(--border-color)', color: 'var(--text-primary)', fontSize: '1rem', outline: 'none', boxShadow: '0 4px 20px rgba(0,0,0,0.2)' }}
+            onKeyDown={(e) => e.key === 'Enter' && !loading && handleSend()}
+            placeholder={
+              hasDataSources
+                ? 'Ask a question about your data... (click any table in the sidebar to insert)'
+                : 'Connect a data source to start asking questions...'
+            }
+            aria-label="Ask a question about your data"
           />
           <button
+            type="button"
+            aria-label="Send query"
             onClick={() => handleSend()}
             disabled={loading || !input.trim()}
-            style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', background: input.trim() && !loading ? 'var(--accent-primary)' : 'rgba(255,255,255,0.05)', color: input.trim() && !loading ? '#fff' : 'var(--text-secondary)', border: 'none', width: '36px', height: '36px', borderRadius: '8px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: input.trim() && !loading ? 'pointer' : 'not-allowed', transition: 'all 0.2s' }}
+            style={{
+              position: 'absolute',
+              right: '12px',
+              top: '50%',
+              transform: 'translateY(-50%)',
+              background: input.trim() && !loading ? 'var(--accent-primary)' : 'rgba(148,163,184,0.12)',
+              color: input.trim() && !loading ? '#fff' : 'var(--text-secondary)',
+              border: 'none',
+              width: '36px',
+              height: '36px',
+              borderRadius: '8px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: input.trim() && !loading ? 'pointer' : 'not-allowed',
+              transition: 'all 0.2s',
+            }}
           >
-            {loading ? <Loader2 size={18} className="spin" /> : <Send size={16} />}
+            {loading ? <Loader2 size={18} className="spinner" /> : <Send size={16} />}
           </button>
         </div>
       </div>

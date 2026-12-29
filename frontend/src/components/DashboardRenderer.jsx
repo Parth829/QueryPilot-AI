@@ -172,7 +172,7 @@ export default function DashboardRenderer({ dashboard, dataResults, forecast }) 
 
       {forecast && (
         <div className="glass-panel" style={{ padding: '20px', marginTop: '24px' }}>
-          <h4 style={{ marginBottom: '16px', color: 'var(--text-secondary)' }}>Prophet Forecast</h4>
+          <h4 style={{ marginBottom: '16px', color: 'var(--text-secondary)' }}>{forecast.model_used || 'Forecast'}</h4>
           <div className="chart-container">
             <Line 
               data={{
